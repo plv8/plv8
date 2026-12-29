@@ -761,12 +761,91 @@ void *term_handler = NULL;
 void *abt_handler = NULL;
 
 /*
+ * DoCall and CompileFunction each wrap a region of execution with
+ * plv8's signal handler, installing it on entry and putting back
+ * whatever was there before on exit. A plv8 call can itself trigger
+ * another one reentrantly (JS calling SQL that calls another plv8
+ * function, or a not-yet-compiled function's first call going through
+ * CompileFunction before DoCall runs it), and the two wrapped regions
+ * then nest. Only the outermost entry for a given signal may actually
+ * install plv8's handler and capture what was there before: an inner
+ * entry installing it again would capture plv8's own handler as "the
+ * handler to restore", and when the inner region's exit "restored" that,
+ * the signal would be left pointing at plv8's handler instead of the
+ * real original once the outer region's own exit tries to restore it.
+ * Likewise, only the outermost exit may actually restore it. Track that
+ * with a depth counter per signal: SIGINT and SIGTERM are installed
+ * from both DoCall and CompileFunction, so their counters are shared
+ * between the two; SIGABRT is only ever touched by DoCall, but still
+ * needs its own counter to handle a plv8 call made reentrantly from
+ * within another one.
+ */
+static int int_depth = 0;
+static int term_depth = 0;
+static int abt_depth = 0;
+
+#ifndef _MSC_VER
+/*
+ * PostgreSQL installs its own signal handlers with sigaction()'s
+ * SA_SIGINFO flag (see src/port/pqsignal.c), so the kernel calls them
+ * with three arguments: the signal number, a siginfo_t *, and a context
+ * pointer. signal() cannot express that flag -- it always installs, and
+ * returns, a plain one-argument handler -- so saving PostgreSQL's handler
+ * with signal() and restoring it with signal() silently drops
+ * SA_SIGINFO from it. The next time that signal is delivered, the
+ * kernel calls PostgreSQL's handler as a one-argument handler, leaving
+ * the siginfo_t/context arguments as whatever its own code or the
+ * calling convention happened to leave in those registers, and
+ * PostgreSQL's handler crashes dereferencing that bogus siginfo_t. Save
+ * and restore the whole sigaction instead, and call the saved handler
+ * with the number of arguments its own flags call for.
+ */
+static struct sigaction int_action, term_action, abt_action;
+
+static void signal_handler(int sig, siginfo_t *info, void *context);
+
+static void *
+install_handler(int sig, struct sigaction *old)
+{
+	struct sigaction act;
+
+	memset(&act, 0, sizeof(act));
+	sigemptyset(&act.sa_mask);
+	act.sa_flags = SA_RESTART | SA_SIGINFO;
+	act.sa_sigaction = signal_handler;
+	sigaction(sig, &act, old);
+
+	/* only used as a non-NULL marker that a handler was captured */
+	return (old->sa_flags & SA_SIGINFO) ? (void *) old->sa_sigaction : (void *) old->sa_handler;
+}
+
+static void
+call_old_handler(const struct sigaction *old, int sig, siginfo_t *info, void *context)
+{
+	if (old->sa_flags & SA_SIGINFO)
+	{
+		if (old->sa_sigaction != NULL)
+			old->sa_sigaction(sig, info, context);
+	}
+	else if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN)
+	{
+		old->sa_handler(sig);
+	}
+}
+#endif
+
+/*
  * signal handler
  *
  * This function kills the execution of the v8 process if a signal is called
  */
+#ifdef _MSC_VER
 void
 signal_handler (int sig) {
+#else
+static void
+signal_handler (int sig, siginfo_t *info, void *context) {
+#endif
 	elog(DEBUG1, "cancelling execution");
 	auto running_context = GetPlv8Context();
 	running_context->interrupted = true;
@@ -776,17 +855,29 @@ signal_handler (int sig) {
 	switch(sig) {
 		case SIGINT:
 			if (int_handler != NULL) {
+#ifdef _MSC_VER
 				((void (*)(int)) int_handler)(sig);
+#else
+				call_old_handler(&int_action, sig, info, context);
+#endif
 			}
 			break;
 		case SIGTERM:
 			if (term_handler != NULL) {
+#ifdef _MSC_VER
 				((void (*)(int)) term_handler)(sig);
+#else
+				call_old_handler(&term_action, sig, info, context);
+#endif
 			}
 			break;
 		case SIGABRT:
 			if (abt_handler != NULL) {
+#ifdef _MSC_VER
 				((void (*)(int)) abt_handler)(sig);
+#else
+				call_old_handler(&abt_action, sig, info, context);
+#endif
 			}
 			break;
 	}
@@ -814,16 +905,28 @@ DoCall(Local<Context> ctx, Handle<Function> fn, Handle<Object> receiver,
 		throw js_error("could not connect to SPI manager");
 
 	// set up the signal handlers
-	if (int_handler == NULL) {
+	if (int_depth++ == 0) {
+#ifdef _MSC_VER
 		int_handler = (void *) signal(SIGINT, signal_handler);
+#else
+		int_handler = install_handler(SIGINT, &int_action);
+#endif
 	}
 
-	if (term_handler == NULL) {
+	if (term_depth++ == 0) {
+#ifdef _MSC_VER
 		term_handler = (void *) signal(SIGTERM, signal_handler);
+#else
+		term_handler = install_handler(SIGTERM, &term_action);
+#endif
 	}
 
-	if (abt_handler == NULL) {
+	if (abt_depth++ == 0) {
+#ifdef _MSC_VER
 		abt_handler = (void *) signal(SIGABRT, signal_handler);
+#else
+		abt_handler = install_handler(SIGABRT, &abt_action);
+#endif
 	}
 
 #ifdef EXECUTION_TIMEOUT
@@ -860,9 +963,21 @@ DoCall(Local<Context> ctx, Handle<Function> fn, Handle<Object> receiver,
 #endif
 
 	// reset signal handlers
-	signal(SIGINT, (void (*)(int)) int_handler);
-	signal(SIGTERM, (void (*)(int)) term_handler);
-	signal(SIGABRT, (void (*)(int)) abt_handler);
+#ifdef _MSC_VER
+	if (--int_depth == 0)
+		signal(SIGINT, (void (*)(int)) int_handler);
+	if (--term_depth == 0)
+		signal(SIGTERM, (void (*)(int)) term_handler);
+	if (--abt_depth == 0)
+		signal(SIGABRT, (void (*)(int)) abt_handler);
+#else
+	if (--int_depth == 0)
+		sigaction(SIGINT, &int_action, NULL);
+	if (--term_depth == 0)
+		sigaction(SIGTERM, &term_action, NULL);
+	if (--abt_depth == 0)
+		sigaction(SIGABRT, &abt_action, NULL);
+#endif
 
 	HandleUnhandledPromiseRejections();
 
@@ -1597,12 +1712,20 @@ CompileFunction(
 	v8::ScriptOrigin origin(isolate, name);
 
 	// set up the signal handlers
-	if (int_handler == NULL) {
+	if (int_depth++ == 0) {
+#ifdef _MSC_VER
 		int_handler = (void *) signal(SIGINT, signal_handler);
+#else
+		int_handler = install_handler(SIGINT, &int_action);
+#endif
 	}
 
-	if (term_handler == NULL) {
+	if (term_depth++ == 0) {
+#ifdef _MSC_VER
 		term_handler = (void *) signal(SIGTERM, signal_handler);
+#else
+		term_handler = install_handler(SIGTERM, &term_action);
+#endif
 	}
 
 #ifdef EXECUTION_TIMEOUT
@@ -1645,8 +1768,17 @@ CompileFunction(
 	}
 #endif
 #endif
-	signal(SIGINT, (void (*)(int)) int_handler);
-	signal(SIGTERM, (void (*)(int)) term_handler);
+#ifdef _MSC_VER
+	if (--int_depth == 0)
+		signal(SIGINT, (void (*)(int)) int_handler);
+	if (--term_depth == 0)
+		signal(SIGTERM, (void (*)(int)) term_handler);
+#else
+	if (--int_depth == 0)
+		sigaction(SIGINT, &int_action, NULL);
+	if (--term_depth == 0)
+		sigaction(SIGTERM, &term_action, NULL);
+#endif
 
 	HandleUnhandledPromiseRejections();
 

@@ -143,14 +143,33 @@ SPIResultToValue(int status)
 	case SPI_OK_DELETE_RETURNING:
 	case SPI_OK_UPDATE_RETURNING:
 	{
+		/*
+		 * Snapshot the row count, tuple descriptor and tuple table up
+		 * front.  Converter::ToValue() assigns JS object properties,
+		 * which can invoke an inherited setter (or other callback) that
+		 * re-enters SPI, e.g. a nested plv8.execute().  That reentrant
+		 * call overwrites the process-global SPI_tuptable/SPI_processed,
+		 * so every row for the rest of this loop must be read through
+		 * our own saved SPITupleTable *, never through the globals
+		 * again -- otherwise a later row can be read with this query's
+		 * tupdesc but the nested query's (differently typed) HeapTuple.
+		 */
 		int				nrows = SPI_processed;
-		Converter		conv(SPI_tuptable->tupdesc);
+		SPITupleTable  *tuptable = SPI_tuptable;
+		Converter		conv(tuptable->tupdesc);
 		Local<Array>	rows = Array::New(isolate, nrows);
 
 		for (int r = 0; r < nrows; r++)
-			rows->Set(context, r, conv.ToValue(SPI_tuptable->vals[r])).Check();
+			rows->Set(context, r, conv.ToValue(tuptable->vals[r])).Check();
 
 		result = rows;
+
+		/*
+		 * Free the table we actually used, not whatever SPI_tuptable
+		 * happens to point to now -- a reentrant call above may have
+		 * replaced it.  Callers must not free it again.
+		 */
+		SPI_freetuptable(tuptable);
 		break;
 	}
 	default:
@@ -888,8 +907,13 @@ plv8_PlanExecute(const FunctionCallbackInfo<v8::Value> &args)
 
 	subtran.exit(true);
 
+	/*
+	 * SPIResultToValue() now frees the tuple table it actually consumed
+	 * itself (see the comment there); SPI_tuptable may no longer point
+	 * to that table by the time we get control back, so don't free it
+	 * again here.
+	 */
 	args.GetReturnValue().Set(SPIResultToValue(status));
-	SPI_freetuptable(SPI_tuptable);
 }
 
 /*
@@ -969,23 +993,36 @@ plv8_CursorFetch(const FunctionCallbackInfo<v8::Value> &args)
 
 	if (SPI_processed > 0)
 	{
-		Converter			conv(SPI_tuptable->tupdesc);
+		/*
+		 * As in SPIResultToValue(): snapshot the row count and tuple
+		 * table before converting any row, and keep using that snapshot
+		 * for the rest of this call.  conv.ToValue() can run arbitrary
+		 * JS (an inherited setter, etc.) that reenters SPI and replaces
+		 * the global SPI_tuptable/SPI_processed; re-reading either
+		 * global mid-loop (the original code re-read SPI_processed as
+		 * the array loop bound on every iteration) risks indexing a
+		 * tuple table with the wrong tupdesc, or walking past the end
+		 * of the table we actually allocated.
+		 */
+		unsigned int		nfetched = SPI_processed;
+		SPITupleTable	   *tuptable = SPI_tuptable;
+		Converter			conv(tuptable->tupdesc);
 
 		if (!wantarray)
 		{
-			Handle<v8::Object>	result = conv.ToValue(SPI_tuptable->vals[0]);
+			Handle<v8::Object>	result = conv.ToValue(tuptable->vals[0]);
 			args.GetReturnValue().Set(result);
-			SPI_freetuptable(SPI_tuptable);
+			SPI_freetuptable(tuptable);
 
 			return;
 		}
 		else
 		{
 			Handle<Array> array = Array::New(isolate);
-			for (unsigned int i = 0; i < SPI_processed; i++)
-				array->Set(context, i, conv.ToValue(SPI_tuptable->vals[i])).Check();
+			for (unsigned int i = 0; i < nfetched; i++)
+				array->Set(context, i, conv.ToValue(tuptable->vals[i])).Check();
 			args.GetReturnValue().Set(array);
-			SPI_freetuptable(SPI_tuptable);
+			SPI_freetuptable(tuptable);
 			return;
 		}
 	}

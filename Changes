@@ -1,5 +1,15 @@
 Revision history for plv8
 
+3.2.6       TBD
+            - fix a reentrant type confusion in plv8.execute(), plan.execute()
+              and cursor.fetch(): JS run while converting an SPI result row
+              (an inherited setter, etc.) could reenter SPI and make later
+              rows in the same conversion read through the wrong tuple
+              descriptor, walk past the end of the tuple table, or
+              dereference it as NULL
+            - fix a crash when a property setter throws during SPI result
+              conversion
+
 3.2.5       2026-09-20
             - fix crash when a cached function is run as a different user via
               security definer or set role, or after plv8_reset() (#606)

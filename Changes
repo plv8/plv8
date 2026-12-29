@@ -1,5 +1,27 @@
 Revision history for plv8
 
+3.2.6       TBD
+            - fix a reentrant type confusion in plv8.execute(), plan.execute()
+              and cursor.fetch(): JS run while converting an SPI result row
+              (an inherited setter, etc.) could reenter SPI and make later
+              rows in the same conversion read through the wrong tuple
+              descriptor, walk past the end of the tuple table, or
+              dereference it as NULL
+            - fix a crash when a property setter throws during SPI result
+              conversion
+            - fix a cross-wrapper type confusion: window object methods,
+              plv8.return_next() and plv8.get_window_object() did not check
+              that Function.prototype.call's receiver was actually the
+              expected wrapper, so e.g. a window method called with a
+              PreparedPlan as "this" reinterpreted unrelated native pointers
+              and could crash the backend from a plain read-only call
+            - fix a use-after-free in plv8_int2array/int4array/int8array/
+              float4array/float8array fast-array conversion: a typed array
+              stashed in a JS global and returned in a later statement
+              could read back whatever unrelated data now occupied its
+              original (by then long freed) PostgreSQL allocation, instead
+              of its own contents
+
 3.2.5       2026-09-20
             - fix crash when a cached function is run as a different user via
               security definer or set role, or after plv8_reset() (#606)

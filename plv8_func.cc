@@ -143,14 +143,33 @@ SPIResultToValue(int status)
 	case SPI_OK_DELETE_RETURNING:
 	case SPI_OK_UPDATE_RETURNING:
 	{
+		/*
+		 * Snapshot the row count, tuple descriptor and tuple table up
+		 * front.  Converter::ToValue() assigns JS object properties,
+		 * which can invoke an inherited setter (or other callback) that
+		 * re-enters SPI, e.g. a nested plv8.execute().  That reentrant
+		 * call overwrites the process-global SPI_tuptable/SPI_processed,
+		 * so every row for the rest of this loop must be read through
+		 * our own saved SPITupleTable *, never through the globals
+		 * again -- otherwise a later row can be read with this query's
+		 * tupdesc but the nested query's (differently typed) HeapTuple.
+		 */
 		int				nrows = SPI_processed;
-		Converter		conv(SPI_tuptable->tupdesc);
+		SPITupleTable  *tuptable = SPI_tuptable;
+		Converter		conv(tuptable->tupdesc);
 		Local<Array>	rows = Array::New(isolate, nrows);
 
 		for (int r = 0; r < nrows; r++)
-			rows->Set(context, r, conv.ToValue(SPI_tuptable->vals[r])).Check();
+			rows->Set(context, r, conv.ToValue(tuptable->vals[r])).Check();
 
 		result = rows;
+
+		/*
+		 * Free the table we actually used, not whatever SPI_tuptable
+		 * happens to point to now -- a reentrant call above may have
+		 * replaced it.  Callers must not free it again.
+		 */
+		SPI_freetuptable(tuptable);
 		break;
 	}
 	default:
@@ -685,6 +704,48 @@ plv8_CheckCursorObject(Handle<v8::Object> self)
 }
 
 /*
+ * A window object's methods have the exact same hazard: they are called
+ * as winobj.method(), but nothing stops winobj.method.call(plan, ...) or
+ * .call(cursor, ...).  A window object has one External internal field
+ * (the current call's FunctionCallInfo), which is structurally the same
+ * shape as internal field 0 of a plan -- also one External, just wrapping
+ * an SPIPlanPtr instead.  Without this check, plv8_MyWindowObject() casts
+ * that SPIPlanPtr to FunctionCallInfo and PG_WINDOW_OBJECT() -- a bare
+ * field-offset cast with no type tag check -- hands back whatever bytes
+ * happen to sit at that offset in the real object as a "WindowObject".
+ * Every other window API function then dereferences that fabricated
+ * WindowObject with no further validation (the Asserts that would
+ * normally catch it are compiled out in production builds), which is a
+ * reliable crash at best and a type-confused write through an
+ * attacker-influenced pointer at worst.
+ */
+static inline void
+plv8_CheckWindowObject(Handle<v8::Object> self)
+{
+	if (self->InternalFieldCount() != 1 ||
+		!self->GetInternalField(0)->IsExternal()) {
+		throw js_error("window function api called with wrong object");
+	}
+}
+
+/*
+ * Likewise, plv8.return_next() and plv8.get_window_object() are called
+ * as plv8.<method>(), but are reachable as <method>.call(plan, ...) or
+ * .call(cursor, ...) too.  Both read specific internal field indices
+ * (PLV8_INTNL_CONV/TUPSTORE/FCINFO) that only exist on the real plv8
+ * object, which is the only wrapper with PLV8_INTNL_MAX internal fields;
+ * a plan or cursor has fewer, so reading those indices on one is an
+ * out-of-bounds internal field access.
+ */
+static inline void
+plv8_CheckPlv8Object(Handle<v8::Object> self)
+{
+	if (self->InternalFieldCount() != PLV8_INTNL_MAX) {
+		throw js_error("called with wrong object");
+	}
+}
+
+/*
  * plan.cursor(args, ...)
  */
 static void
@@ -888,8 +949,13 @@ plv8_PlanExecute(const FunctionCallbackInfo<v8::Value> &args)
 
 	subtran.exit(true);
 
+	/*
+	 * SPIResultToValue() now frees the tuple table it actually consumed
+	 * itself (see the comment there); SPI_tuptable may no longer point
+	 * to that table by the time we get control back, so don't free it
+	 * again here.
+	 */
 	args.GetReturnValue().Set(SPIResultToValue(status));
-	SPI_freetuptable(SPI_tuptable);
 }
 
 /*
@@ -969,23 +1035,36 @@ plv8_CursorFetch(const FunctionCallbackInfo<v8::Value> &args)
 
 	if (SPI_processed > 0)
 	{
-		Converter			conv(SPI_tuptable->tupdesc);
+		/*
+		 * As in SPIResultToValue(): snapshot the row count and tuple
+		 * table before converting any row, and keep using that snapshot
+		 * for the rest of this call.  conv.ToValue() can run arbitrary
+		 * JS (an inherited setter, etc.) that reenters SPI and replaces
+		 * the global SPI_tuptable/SPI_processed; re-reading either
+		 * global mid-loop (the original code re-read SPI_processed as
+		 * the array loop bound on every iteration) risks indexing a
+		 * tuple table with the wrong tupdesc, or walking past the end
+		 * of the table we actually allocated.
+		 */
+		unsigned int		nfetched = SPI_processed;
+		SPITupleTable	   *tuptable = SPI_tuptable;
+		Converter			conv(tuptable->tupdesc);
 
 		if (!wantarray)
 		{
-			Handle<v8::Object>	result = conv.ToValue(SPI_tuptable->vals[0]);
+			Handle<v8::Object>	result = conv.ToValue(tuptable->vals[0]);
 			args.GetReturnValue().Set(result);
-			SPI_freetuptable(SPI_tuptable);
+			SPI_freetuptable(tuptable);
 
 			return;
 		}
 		else
 		{
 			Handle<Array> array = Array::New(isolate);
-			for (unsigned int i = 0; i < SPI_processed; i++)
-				array->Set(context, i, conv.ToValue(SPI_tuptable->vals[i])).Check();
+			for (unsigned int i = 0; i < nfetched; i++)
+				array->Set(context, i, conv.ToValue(tuptable->vals[i])).Check();
 			args.GetReturnValue().Set(array);
-			SPI_freetuptable(SPI_tuptable);
+			SPI_freetuptable(tuptable);
 			return;
 		}
 	}
@@ -1076,6 +1155,9 @@ static void
 plv8_ReturnNext(const FunctionCallbackInfo<v8::Value>& args)
 {
 	Handle<v8::Object>	self = args.This();
+
+	plv8_CheckPlv8Object(self);
+
 	Handle<v8::Value>	conv_value = self->GetInternalField(PLV8_INTNL_CONV);
 
 	if (!conv_value->IsExternal())
@@ -1198,6 +1280,9 @@ plv8_GetWindowObject(const FunctionCallbackInfo<v8::Value>& args)
 {
 	Isolate*			isolate = args.GetIsolate();
 	Handle<v8::Object>	self = args.This();
+
+	plv8_CheckPlv8Object(self);
+
 	Handle<v8::Value>	fcinfo_value =
 			self->GetInternalField(PLV8_INTNL_FCINFO);
 
@@ -1218,6 +1303,9 @@ static inline WindowObject
 plv8_MyWindowObject(const FunctionCallbackInfo<v8::Value>& args)
 {
 	Handle<v8::Object>	self = args.This();
+
+	plv8_CheckWindowObject(self);
+
 	/* fcinfo is embedded in the internal field.  See plv8_GetWindowObject() */
 	FunctionCallInfo fcinfo = static_cast<FunctionCallInfo>(
 			Handle<External>::Cast(self->GetInternalField(0))->Value());
@@ -1241,6 +1329,9 @@ static inline plv8_type *
 plv8_MyArgType(const FunctionCallbackInfo<v8::Value>& args, int argno)
 {
 	Handle<v8::Object>	self = args.This();
+
+	plv8_CheckWindowObject(self);
+
 	FunctionCallInfo fcinfo = static_cast<FunctionCallInfo>(
 			Handle<External>::Cast(self->GetInternalField(0))->Value());
 
@@ -1259,6 +1350,9 @@ static inline void
 plv8_CheckArgno(const FunctionCallbackInfo<v8::Value>& args, int argno)
 {
 	Handle<v8::Object>	self = args.This();
+
+	plv8_CheckWindowObject(self);
+
 	FunctionCallInfo fcinfo = static_cast<FunctionCallInfo>(
 			Handle<External>::Cast(self->GetInternalField(0))->Value());
 

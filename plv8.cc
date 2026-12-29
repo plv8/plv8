@@ -2085,6 +2085,7 @@ Converter::ToValue(HeapTuple tuple)
 	Isolate		   *isolate = Isolate::GetCurrent();
     Local<Context>  context = isolate->GetCurrentContext();
 	Local<Object>	obj = Object::New(isolate);
+	TryCatch		try_catch(isolate);
 
 	for (int c = 0; c < m_tupdesc->natts; c++)
 	{
@@ -2096,7 +2097,18 @@ Converter::ToValue(HeapTuple tuple)
 
 		datum = heap_getattr(tuple, c + 1, m_tupdesc, &isnull);
 
-		obj->Set(context, m_colnames[c], ::ToValue(datum, isnull, &m_coltypes[c])).Check();
+		/*
+		 * obj is a fresh plain object, but assigning a property still
+		 * walks its prototype chain, so an inherited setter can run
+		 * arbitrary JS here -- including code that throws.  When it
+		 * does, Set() returns Nothing rather than Just(true); calling
+		 * .Check() (== FromJust()) on that aborts the whole backend via
+		 * V8's fatal-error handler instead of raising a catchable
+		 * error, so check it explicitly and turn it into a normal
+		 * plv8 exception.
+		 */
+		if (obj->Set(context, m_colnames[c], ::ToValue(datum, isnull, &m_coltypes[c])).IsNothing())
+			throw js_error(try_catch);
 	}
 
 	return obj;

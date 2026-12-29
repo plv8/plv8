@@ -616,7 +616,7 @@ ConvertObject(Local<v8::Object> object) {
 
 static Local<Object>
 CreateExternalArray(void *data, plv8_external_array_type array_type,
-					int byte_size, Datum datum)
+					int byte_size)
 {
 	Isolate* isolate = Isolate::GetCurrent();
 	Local<v8::ArrayBuffer> buffer;
@@ -664,8 +664,20 @@ CreateExternalArray(void *data, plv8_external_array_type array_type,
 	{
 		throw js_error("unexpected typed array layout");
 	}
-	array->SetInternalField(0, External::New(isolate, DatumGetPointer(datum)));
-	/* Remember what kind of datum field 0 points to; see ExtractExternalArrayDatum(). */
+	/*
+	 * Record only what *kind* of PostgreSQL value this array represents
+	 * (a bytea's raw bytes, vs. an int2/int4/float4/float8/int8 array's
+	 * elements) -- ToArrayDatum()/ToScalarDatum() use that to decide
+	 * whether this typed array is an acceptable source for a value of a
+	 * particular destination type.  Deliberately keep no PostgreSQL
+	 * pointer here at all: this JS object can be kept alive by script
+	 * (e.g. stashed in a global) well past the end of the call that
+	 * created it, and by then the PostgreSQL allocation `data` was
+	 * copied from can have been released and its memory context's space
+	 * reused for something else entirely, making any such pointer stale
+	 * and unsafe to dereference.  The data itself lives on safely in
+	 * V8's own backing store, copied below.
+	 */
 	array->SetInternalField(1, Int32::New(isolate, array_type));
 
 	// needs to be a copy, as the data could go away
@@ -675,43 +687,44 @@ CreateExternalArray(void *data, plv8_external_array_type array_type,
 }
 
 /*
- * Return the datum behind a typed array created by CreateExternalArray().
- * That datum is a bytea for a Uint8Array made from a bytea and an array for
- * every other kind, so the caller says which one it can accept
- * (want_bytea); anything else would be misread as the wrong type.
+ * Is value a typed array made by CreateExternalArray() to represent a
+ * PostgreSQL array's elements (as opposed to a bytea's raw bytes) of the
+ * given PostgreSQL element type?  A typed array made from JavaScript
+ * (e.g. new Int32Array(...)) carries no such tag and never matches here;
+ * ToArrayDatum() then falls back to its ordinary "not an Array" rejection,
+ * exactly as it already did before CreateExternalArray() existed.
+ *
+ * This only ever inspects the *kind tag* in internal field 1, which is
+ * just a small integer, never a PostgreSQL pointer: the typed array's
+ * actual element data is read straight from its own V8 backing store
+ * (which outlives any particular PostgreSQL allocation), not from any
+ * stored native pointer. See CreateExternalArray() for why no such
+ * pointer is kept at all.
  */
-static void *
-ExtractExternalArrayDatum(Handle<v8::Value> value, bool want_bytea)
+static bool
+ExternalArrayMatchesElementType(Handle<v8::Value> value, Oid dest_elemtype)
 {
-	if (value->IsUndefined() || value->IsNull()) {
-		return NULL;
-	}
+	if (!value->IsTypedArray())
+		return false;
 
-	if (value->IsTypedArray())
+	Handle<Object> object = Handle<Object>::Cast(value);
+
+	if (object->InternalFieldCount() < 2 ||
+		!object->GetInternalField(1)->IsInt32())
+		return false;
+
+	Oid source_elemtype;
+	switch (object->GetInternalField(1).As<Int32>()->Value())
 	{
-		Handle<Object> object = Handle<Object>::Cast(value);
-
-		/*
-		 * Only arrays created by CreateExternalArray() carry a datum pointer.
-		 * Typed arrays created in JavaScript do not, so don't trust field 0.
-		 */
-		if (object->InternalFieldCount() < 2 ||
-			!object->GetInternalField(0)->IsExternal() ||
-			!object->GetInternalField(1)->IsInt32())
-		{
-			return NULL;
-		}
-
-		bool is_bytea = object->GetInternalField(1).As<Int32>()->Value() ==
-							kExternalUnsignedByteArray;
-		if (is_bytea != want_bytea)
-		{
-			return NULL;
-		}
-		return Handle<External>::Cast(object->GetInternalField(0))->Value();
+	case kExternalShortArray:	source_elemtype = INT2OID; break;
+	case kExternalIntArray:	source_elemtype = INT4OID; break;
+	case kExternalFloatArray:	source_elemtype = FLOAT4OID; break;
+	case kExternalDoubleArray:	source_elemtype = FLOAT8OID; break;
+	case kExternalInt64Array:	source_elemtype = INT8OID; break;
+	default:					return false; /* a bytea's bytes, not an array's elements */
 	}
 
-	return NULL;
+	return source_elemtype == dest_elemtype;
 }
 
 Datum
@@ -824,13 +837,6 @@ ToScalarDatum(Handle<v8::Value> value, bool *isnull, plv8_type *type)
 				memcpy(VARDATA(result), data, len);
 				return PointerGetDatum(result);
 			}
-
-			void *datum_p = ExtractExternalArrayDatum(value, true);
-
-			if (datum_p)
-			{
-				return PointerGetDatum(datum_p);
-			}
 		}
 		break;
 
@@ -901,6 +907,7 @@ ToArrayDatum(Handle<v8::Value> value, bool *isnull, plv8_type *type)
 	ArrayType  *result;
 	Isolate *isolate = Isolate::GetCurrent();
 	Local<Context>		context = isolate->GetCurrentContext();
+	Handle<v8::Object>	source;
 
 	if (value->IsUndefined() || value->IsNull())
 	{
@@ -908,44 +915,53 @@ ToArrayDatum(Handle<v8::Value> value, bool *isnull, plv8_type *type)
 		return (Datum) 0;
 	}
 
-	void *datum_p = ExtractExternalArrayDatum(value, false);
-
-	/*
-	 * The array must also have the element type being returned.  For an
-	 * ordinary array type typid is already the element type; the external
-	 * array domains keep the domain's own type.
-	 */
-	if (datum_p)
+	if (value->IsTypedArray())
 	{
-		Oid			elemtype = type->ext_array ?
-							get_element_type(getBaseType(type->typid)) :
-							type->typid;
+		/*
+		 * A typed array (such as CreateExternalArray() makes for the
+		 * plv8_*array external-array domains) is not a JS Array, so the
+		 * Array::Cast()/IsArray() check below would always reject it.
+		 * Accept it here -- but only once ExternalArrayMatchesElementType()
+		 * confirms it actually represents elements of the type being
+		 * returned -- and read its elements the ordinary way below,
+		 * through V8's own indexed Get(), rather than ever trusting a
+		 * PostgreSQL pointer squirreled away at array-creation time: see
+		 * CreateExternalArray() for why no such pointer is kept at all.
+		 *
+		 * The element type being returned: for an ordinary array type,
+		 * type->typid is already the element type; the external array
+		 * domains keep the domain's own type instead.
+		 */
+		Oid			dest_elemtype = type->ext_array ?
+								get_element_type(getBaseType(type->typid)) :
+								type->typid;
 
-		if (ARR_ELEMTYPE((ArrayType *) datum_p) != elemtype)
-		{
-			datum_p = NULL;
-		}
+		if (!ExternalArrayMatchesElementType(value, dest_elemtype))
+			throw js_error("value is not an Array");
+
+		source = Handle<v8::Object>::Cast(value);
+		length = (int) Handle<v8::TypedArray>::Cast(value)->Length();
 	}
-	if (datum_p)
+	else
 	{
-		*isnull = false;
-		return PointerGetDatum(datum_p);
+		Handle<Array> array(Handle<Array>::Cast(value));
+		if (array.IsEmpty() || !array->IsArray())
+			throw js_error("value is not an Array");
+
+		source = array;
+		length = array->Length();
 	}
 
-	Handle<Array> array(Handle<Array>::Cast(value));
-	if (array.IsEmpty() || !array->IsArray())
-		throw js_error("value is not an Array");
-
-	length = array->Length();
 	values = (Datum *) palloc(sizeof(Datum) * length);
 	nulls = (bool *) palloc(sizeof(bool) * length);
 	ndims[0] = length;
 	for (int i = 0; i < length; i++) {
+		Handle<v8::Value> elem = source->Get(context, i).ToLocalChecked();
 		if (type->is_composite)
 		{
-			values[i] = ToRecordDatum(array->Get(context, i).ToLocalChecked(), &nulls[i], type);
+			values[i] = ToRecordDatum(elem, &nulls[i], type);
 		} else {
-			values[i] = ToScalarDatum(array->Get(context, i).ToLocalChecked(), &nulls[i], type);
+			values[i] = ToScalarDatum(elem, &nulls[i], type);
 		}
 	}
 
@@ -1068,8 +1084,7 @@ ToScalarValue(Datum datum, bool isnull, plv8_type *type)
 
 		return CreateExternalArray(VARDATA_ANY(p),
 								   kExternalUnsignedByteArray,
-								   VARSIZE_ANY_EXHDR(p),
-								   PointerGetDatum(p));
+								   VARSIZE_ANY_EXHDR(p));
 	}
 	case JSONOID:
 	{
@@ -1141,8 +1156,7 @@ ToArrayValue(Datum datum, bool isnull, plv8_type *type)
 										ARR_OVERHEAD_NONULLS(1);
 				return CreateExternalArray(ARR_DATA_PTR(array),
 									   type->ext_array,
-									   data_bytes,
-									   PointerGetDatum(array));
+									   data_bytes);
 			}
 		}
 

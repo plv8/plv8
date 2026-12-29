@@ -15,6 +15,12 @@ Revision history for plv8
               expected wrapper, so e.g. a window method called with a
               PreparedPlan as "this" reinterpreted unrelated native pointers
               and could crash the backend from a plain read-only call
+            - fix a use-after-free in plv8_int2array/int4array/int8array/
+              float4array/float8array fast-array conversion: a typed array
+              stashed in a JS global and returned in a later statement
+              could read back whatever unrelated data now occupied its
+              original (by then long freed) PostgreSQL allocation, instead
+              of its own contents
 
 3.2.5       2026-09-20
             - fix crash when a cached function is run as a different user via

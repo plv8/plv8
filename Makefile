@@ -1,5 +1,5 @@
 
-PLV8_VERSION = 3.2.5
+PLV8_VERSION = 3.2.6
 
 CP := cp
 PG_CONFIG = pg_config

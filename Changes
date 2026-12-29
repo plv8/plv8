@@ -1,6 +1,6 @@
 Revision history for plv8
 
-3.2.6       TBD
+3.2.6       2026-12-29
             - fix a reentrant type confusion in plv8.execute(), plan.execute()
               and cursor.fetch(): JS run while converting an SPI result row
               (an inherited setter, etc.) could reenter SPI and make later
@@ -21,6 +21,21 @@ Revision history for plv8
               could read back whatever unrelated data now occupied its
               original (by then long freed) PostgreSQL allocation, instead
               of its own contents
+            - fix a crash on PostgreSQL 19: once a session had made any plv8
+              call, a later statement timeout or query cancellation in that
+              session could crash the backend, because PostgreSQL 19 installs
+              its signal handlers with sigaction()'s SA_SIGINFO flag, and
+              saving/restoring them with signal() (as plv8 did to install its
+              own handler for the duration of a call) silently dropped that
+              flag from PostgreSQL's handler (#622)
+            - fix plv8's own signal handler, installed so a JS execution can
+              be interrupted by a cancel or terminate signal, being left
+              permanently uninstalled after a session's first plv8 call: the
+              handler is installed once per call and put back when the call
+              returns, but a guard meant to install it only once per backend
+              never noticed it had already been put back, so a signal
+              arriving during any later call's JS execution reached
+              PostgreSQL's own handler directly instead of interrupting it
 
 3.2.5       2026-09-20
             - fix crash when a cached function is run as a different user via

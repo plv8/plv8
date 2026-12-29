@@ -9,6 +9,12 @@ Revision history for plv8
               dereference it as NULL
             - fix a crash when a property setter throws during SPI result
               conversion
+            - fix a cross-wrapper type confusion: window object methods,
+              plv8.return_next() and plv8.get_window_object() did not check
+              that Function.prototype.call's receiver was actually the
+              expected wrapper, so e.g. a window method called with a
+              PreparedPlan as "this" reinterpreted unrelated native pointers
+              and could crash the backend from a plain read-only call
 
 3.2.5       2026-09-20
             - fix crash when a cached function is run as a different user via

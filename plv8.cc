@@ -358,7 +358,15 @@ _PG_init(void)
                                    NULL,
                                    &plv8_start_proc,
                                    NULL,
-                                   PGC_USERSET, 0,
+                                   /*
+                                    * Superusers only: the start proc runs as
+                                    * whoever creates the context, so a value a
+                                    * less-privileged role plants (ALTER
+                                    * DATABASE ... SET, or SET before calling a
+                                    * SECURITY DEFINER function) would run that
+                                    * role's code as the context's owner.
+                                    */
+                                   PGC_SUSET, 0,
                                    NULL,
                                    NULL,
                                    NULL);

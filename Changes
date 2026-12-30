@@ -72,6 +72,9 @@ Revision history for plv8
               made from infinity, which JS cannot represent
             - fix Dates in arrays and on the top level becoming {} in jsonb
             - return rows from MERGE ... RETURNING on postgres 17 and later
+            - make plv8.start_proc settable only by superusers; a value chosen
+              by a less-privileged role ran that role's code as the owner of
+              the JavaScript context (CVE-TBD)
             - fix upgrade scripts leaving plv8_reset() and plv8_info() on the
               library of the old version, where they had no effect; add them
               and plv8_int8array when upgrading from versions before 3.0

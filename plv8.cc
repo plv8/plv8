@@ -682,6 +682,12 @@ plv8_reset(PG_FUNCTION_ARGS)
 		if (ContextVector[i]->user_id == user_id)
 		{
 			plv8_context * context = ContextVector[i];
+
+			/* An isolate cannot be disposed of while it is running. */
+			if (context->isolate->IsInUse())
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_IN_USE),
+						 errmsg("cannot reset plv8 while a plv8 function is running")));
 			ContextVector.erase(ContextVector.begin() + i);
 			killPlv8Context(context);
 			pfree(context);
@@ -729,7 +735,7 @@ plv8_info(PG_FUNCTION_ARGS)
 
 		char 			   *username = GetUserNameFromId(ContextVector[i]->user_id, false);
 
-		obj->Set(context, v8::String::NewFromUtf8Literal(isolate, "user"),
+		obj->CreateDataProperty(context, v8::String::NewFromUtf8Literal(isolate, "user"),
            v8::String::NewFromUtf8(isolate, username).ToLocalChecked()).Check();
 		GetMemoryInfo(obj);
 
@@ -1254,7 +1260,7 @@ CallSRFunction(PG_FUNCTION_ARGS, plv8_exec_env *xenv,
 		// return an array of records.
 		int	length = array->Length();
 		for (int i = 0; i < length; i++)
-			conv.ToDatum(array->Get(context, i).ToLocalChecked(), tupstore);
+			conv.ToDatum(GetProperty(array, i), tupstore);
 	}
 	else
 	{
@@ -1368,7 +1374,7 @@ CallTrigger(PG_FUNCTION_ARGS, plv8_exec_env *xenv)
 	// 9: TG_ARGV
 	Handle<Array> tgargs = Array::New(xenv->isolate, trig->tg_trigger->tgnargs);
 	for (int i = 0; i < trig->tg_trigger->tgnargs; i++)
-		tgargs->Set(context, i, ToString(trig->tg_trigger->tgargs[i])).Check();
+		SetProperty(tgargs, i, ToString(trig->tg_trigger->tgargs[i]));
 	args[9] = tgargs;
 
 	TryCatch			try_catch(xenv->isolate);
@@ -1414,8 +1420,6 @@ plv8_call_validator(PG_FUNCTION_ARGS)
 	Form_pg_proc	proc;
 	char			functyptype;
 	bool			is_trigger = false;
-	CurrentContextScope	context_scope(context);
-	Isolate::Scope  scope(context->isolate);
 
 	if (!CheckFunctionValidatorAccess(fcinfo->flinfo->fn_oid, fn_oid))
 		PG_RETURN_VOID();
@@ -1448,6 +1452,13 @@ plv8_call_validator(PG_FUNCTION_ARGS)
 
 	try
 	{
+		/*
+		 * These have to end before an error is rethrown below, or the
+		 * isolate would be considered in use from then on.
+		 */
+		CurrentContextScope	context_scope(context);
+		Isolate::Scope	scope(context->isolate);
+
 		/* Don't use validator's fcinfo */
 		plv8_proc	   *proc = Compile(fn_oid, NULL,
 									   true, is_trigger);
@@ -2017,7 +2028,12 @@ GetPlv8Context() {
 		Local<ObjectTemplate>	global = Local<ObjectTemplate>::New(isolate, GetGlobalObjectTemplate(isolate));
 
 		new(&my_context->context) Persistent<Context>();
-		my_context->context.Reset(isolate, Context::New(isolate, NULL, global));
+		Local<Context>			js_context = Context::New(isolate, NULL, global);
+		my_context->context.Reset(isolate, js_context);
+		new(&my_context->plv8_object) Persistent<Object>();
+		my_context->plv8_object.Reset(isolate, Local<Object>::Cast(
+				js_context->Global()->Get(js_context, v8::String::NewFromUtf8Literal(isolate,
+						"plv8", NewStringType::kInternalized)).ToLocalChecked()));
 		my_context->user_id = user_id;
 		my_context->id = next_context_id++;
 
@@ -2336,7 +2352,10 @@ Converter::ToDatum(Handle<v8::Value> value, Tuplestorestate *tupstore)
 
 	if (!m_is_scalar)
 	{
-		Handle<Array> names = obj->GetPropertyNames(isolate->GetCurrentContext()).ToLocalChecked();
+		Handle<Array> names;
+
+		if (!obj->GetPropertyNames(context).ToLocal(&names))
+			throw js_error(try_catch);
 
 		for (int c = 0; c < m_tupdesc->natts; c++)
 		{
@@ -2345,9 +2364,9 @@ Converter::ToDatum(Handle<v8::Value> value, Tuplestorestate *tupstore)
 
 			bool found = false;
 			CString  colname(m_colnames[c]);
-			for (int d = 0; d < m_tupdesc->natts; d++)
+			for (int d = 0; d < m_tupdesc->natts && d < (int) names->Length(); d++)
 			{
-				CString fname(names->Get(context, d).ToLocalChecked());
+				CString fname(GetProperty(names, d));
 				if (strcmp(colname, fname) == 0)
 				{
 					found = true;
@@ -2368,7 +2387,7 @@ Converter::ToDatum(Handle<v8::Value> value, Tuplestorestate *tupstore)
 			continue;
 		}
 
-		Handle<v8::Value> attr = m_is_scalar ? value : obj->Get(context, m_colnames[c]).ToLocalChecked();
+		Handle<v8::Value> attr = m_is_scalar ? value : GetProperty(obj, m_colnames[c]);
 		if (attr.IsEmpty() || attr->IsUndefined() || attr->IsNull())
 			nulls[c] = true;
 		else

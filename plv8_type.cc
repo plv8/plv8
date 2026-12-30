@@ -13,6 +13,7 @@ extern "C" {
 #endif
 #include "access/htup_details.h"
 #include "catalog/pg_type.h"
+#include "miscadmin.h"
 #include "parser/parse_coerce.h"
 #include "utils/array.h"
 #include "utils/date.h"
@@ -179,7 +180,6 @@ GetJsonbValue(JsonbValue *scalarVal) {
 static Local<v8::Object>
 JsonbIterate(JsonbIterator **it, Local<v8::Object> container) {
   Isolate *isolate = Isolate::GetCurrent();
-	Local<Context>		context = isolate->GetCurrentContext();
   JsonbValue val;
 	int32 count = 0;
   JsonbIteratorToken token;
@@ -192,10 +192,10 @@ JsonbIterate(JsonbIterator **it, Local<v8::Object> container) {
     case WJB_BEGIN_OBJECT:
 			obj = v8::Object::New(isolate);
 			if (container->IsArray()) {
-				container->Set(context, count, JsonbIterate(it, obj)).Check();
+				SetProperty(container, count, JsonbIterate(it, obj));
 				count++;
 			} else {
-				container->Set(context, key, JsonbIterate(it, obj)).Check();
+				SetProperty(container, key, JsonbIterate(it, obj));
 			}
       break;
 
@@ -207,10 +207,10 @@ JsonbIterate(JsonbIterator **it, Local<v8::Object> container) {
     case WJB_BEGIN_ARRAY:
 			obj = v8::Array::New(isolate);
 			if (container->IsArray()) {
-				container->Set(context, count, JsonbIterate(it, obj)).Check();
+				SetProperty(container, count, JsonbIterate(it, obj));
 				count++;
 			} else {
-				container->Set(context, key, JsonbIterate(it, obj)).Check();
+				SetProperty(container, key, JsonbIterate(it, obj));
 			}
       break;
 
@@ -226,12 +226,12 @@ JsonbIterate(JsonbIterator **it, Local<v8::Object> container) {
 
     case WJB_VALUE:
       // object value
-			container->Set(context, key, GetJsonbValue(&val)).Check();
+			SetProperty(container, key, GetJsonbValue(&val));
       break;
 
     case WJB_ELEM:
       // array element
-			container->Set(context, count, GetJsonbValue(&val)).Check();
+			SetProperty(container, count, GetJsonbValue(&val));
 			count++;
       break;
 
@@ -267,16 +267,23 @@ ConvertJsonb(JsonbContainer *in) {
 	return JsonbIterate(&it, container);
 }
 
+/* The objects and arrays around the one being converted to jsonb */
+typedef struct JsonbParent
+{
+	Local<v8::Object>		object;
+	const struct JsonbParent *parent;
+} JsonbParent;
+
 #if PG_VERSION_NUM >= 190000
 static JsonbValue *
-JsonbObjectFromObject(JsonbInState *pstate, Local<v8::Object> object);
+JsonbObjectFromObject(JsonbInState *pstate, Local<v8::Object> object, const JsonbParent *parent);
 static JsonbValue *
-JsonbArrayFromArray(JsonbInState *pstate, Local<v8::Object> object);
+JsonbArrayFromArray(JsonbInState *pstate, Local<v8::Object> object, const JsonbParent *parent);
 #else
 static JsonbValue *
-JsonbObjectFromObject(JsonbParseState **pstate, Local<v8::Object> object);
+JsonbObjectFromObject(JsonbParseState **pstate, Local<v8::Object> object, const JsonbParent *parent);
 static JsonbValue *
-JsonbArrayFromArray(JsonbParseState **pstate, Local<v8::Object> object);
+JsonbArrayFromArray(JsonbParseState **pstate, Local<v8::Object> object, const JsonbParent *parent);
 #endif
 
 static void LogType(Local<v8::Value> val, bool asError = true) {
@@ -425,6 +432,30 @@ TimeAs8601 (double millis) {
 }
 
 /*
+ * Refuse to convert circular structures, like JSON.stringify() does, and ones
+ * nested so deeply that we would run out of stack.
+ */
+static void
+CheckJsonbNesting(Local<v8::Object> object, const JsonbParent *parent)
+{
+	for (; parent != NULL; parent = parent->parent)
+	{
+		if (parent->object->StrictEquals(object))
+			throw js_error("cannot convert circular structure to jsonb");
+	}
+
+	PG_TRY();
+	{
+		check_stack_depth();
+	}
+	PG_CATCH();
+	{
+		throw pg_error();
+	}
+	PG_END_TRY();
+}
+
+/*
  * Fill in a jbvString from a JS string.  The length has to be that of the
  * converted copy, not of the UTF-8 original: they differ when the database
  * encoding is not UTF-8.  An embedded NUL cannot be represented in jsonb (or
@@ -468,7 +499,7 @@ JsonbFromValue(JsonbParseState **pstate, Local<v8::Value> value, JsonbIteratorTo
 
 	// if the token type is a key, the only valid value is jbvString
 	if (type == WJB_KEY) {
-		v8::String::Utf8Value utf8(isolate, value->ToString(context).ToLocalChecked());
+		v8::String::Utf8Value utf8(isolate, ToJSString(value));
 		SetJsonbString(&val, utf8);
 	} else {
 		if (value->IsBoolean()) {
@@ -479,7 +510,7 @@ JsonbFromValue(JsonbParseState **pstate, Local<v8::Value> value, JsonbIteratorTo
 		} else if (value->IsUndefined()) {
 			return NULL;
 		} else if (value->IsString()) {
-			v8::String::Utf8Value utf8(isolate, value->ToString(context).ToLocalChecked());
+			v8::String::Utf8Value utf8(isolate, ToJSString(value));
 			SetJsonbString(&val, utf8);
 		} else if (value->IsNumber()) {
 			if (value->IsInt32()) {
@@ -497,7 +528,7 @@ JsonbFromValue(JsonbParseState **pstate, Local<v8::Value> value, JsonbIteratorTo
 				val.type = jbvNumeric;
 			}
 		} else if (value->IsDate()) {
-			double t = value->NumberValue(context).ToChecked();
+			double t = Local<v8::Date>::Cast(value)->ValueOf();
 			if (isnan(t)) {
 				val.type = jbvNull;
 			} else {
@@ -507,7 +538,7 @@ JsonbFromValue(JsonbParseState **pstate, Local<v8::Value> value, JsonbIteratorTo
 			}
 		} else {
 			LogType(value, false);
-			v8::String::Utf8Value utf8(isolate, value->ToString(context).ToLocalChecked());
+			v8::String::Utf8Value utf8(isolate, ToJSString(value));
 			SetJsonbString(&val, utf8);
 		}
 	}
@@ -522,12 +553,12 @@ JsonbFromValue(JsonbParseState **pstate, Local<v8::Value> value, JsonbIteratorTo
 
 static JsonbValue *
 #if PG_VERSION_NUM >= 190000
-JsonbArrayFromArray(JsonbInState *pstate, Local<v8::Object> object) {
+JsonbArrayFromArray(JsonbInState *pstate, Local<v8::Object> object, const JsonbParent *parent) {
 #else
-JsonbArrayFromArray(JsonbParseState **pstate, Local<v8::Object> object) {
+JsonbArrayFromArray(JsonbParseState **pstate, Local<v8::Object> object, const JsonbParent *parent) {
 #endif
-	Isolate *isolate = Isolate::GetCurrent();
-	Local<Context>		context = isolate->GetCurrentContext();
+	CheckJsonbNesting(object, parent);
+	JsonbParent self = { object, parent };
 #if PG_VERSION_NUM >= 190000
 	pushJsonbValue(pstate, WJB_BEGIN_ARRAY, NULL);
 	JsonbValue *val = pstate->result;
@@ -536,12 +567,14 @@ JsonbArrayFromArray(JsonbParseState **pstate, Local<v8::Object> object) {
 #endif
 	Local<v8::Array> a = Local<v8::Array>::Cast(object);
 	for (size_t i = 0; i < a->Length(); i++) {
-		Local<v8::Value> o = a->Get(context, i).ToLocalChecked();
+		Local<v8::Value> o = GetProperty(a, i);
 
-		if (o->IsArray()) {
-			val = JsonbArrayFromArray(pstate, Local<v8::Array>::Cast(o));
+		if (o->IsDate()) {
+			val = JsonbFromValue(pstate, o, WJB_ELEM);
+		} else if (o->IsArray()) {
+			val = JsonbArrayFromArray(pstate, Local<v8::Array>::Cast(o), &self);
 		} else if (o->IsObject()) {
-			val = JsonbObjectFromObject(pstate, Local<v8::Object>::Cast(o));
+			val = JsonbObjectFromObject(pstate, Local<v8::Object>::Cast(o), &self);
 		} else {
 			val = JsonbFromValue(pstate, o, WJB_ELEM);
 		}
@@ -559,31 +592,37 @@ JsonbArrayFromArray(JsonbParseState **pstate, Local<v8::Object> object) {
 
 static JsonbValue *
 #if PG_VERSION_NUM >= 190000
-JsonbObjectFromObject(JsonbInState *pstate, Local<v8::Object> object) {
+JsonbObjectFromObject(JsonbInState *pstate, Local<v8::Object> object, const JsonbParent *parent) {
 #else
-JsonbObjectFromObject(JsonbParseState **pstate, Local<v8::Object> object) {
+JsonbObjectFromObject(JsonbParseState **pstate, Local<v8::Object> object, const JsonbParent *parent) {
 #endif
 	Isolate *isolate = Isolate::GetCurrent();
 	Local<Context>		context = isolate->GetCurrentContext();
+	CheckJsonbNesting(object, parent);
+	JsonbParent self = { object, parent };
 #if PG_VERSION_NUM >= 190000
 	pushJsonbValue(pstate, WJB_BEGIN_OBJECT, NULL);
 	JsonbValue *val = pstate->result;
 #else
 	JsonbValue *val = pushJsonbValue(pstate, WJB_BEGIN_OBJECT, NULL);
 #endif
-	Local<Array> arr = object->GetOwnPropertyNames(context).ToLocalChecked();
+	TryCatch try_catch(isolate);
+	Local<Array> arr;
+
+	if (!object->GetOwnPropertyNames(context).ToLocal(&arr))
+		throw js_error(try_catch);
 
 	for (size_t i = 0; i < arr->Length(); i++) {
 		Local<v8::Value> v = arr->Get(context, i).ToLocalChecked();
 		val = JsonbFromValue(pstate, v, WJB_KEY);
-		Local<v8::Value> o = object->Get(context, v).ToLocalChecked();
+		Local<v8::Value> o = GetProperty(object, v);
 
 		if (o->IsDate()) {
 			val = JsonbFromValue(pstate, o, WJB_VALUE);
 		} else if (o->IsArray()) {
-			val = JsonbArrayFromArray(pstate, Local<v8::Array>::Cast(o));
+			val = JsonbArrayFromArray(pstate, Local<v8::Array>::Cast(o), &self);
 		} else if (o->IsObject()) {
-			val = JsonbObjectFromObject(pstate, Local<v8::Object>::Cast(o));
+			val = JsonbObjectFromObject(pstate, Local<v8::Object>::Cast(o), &self);
 		} else {
 			val = JsonbFromValue(pstate, o, WJB_VALUE);
 		}
@@ -618,9 +657,9 @@ ConvertObject(Local<v8::Object> object) {
 
 	try {
 	if (object->IsArray()) {
-		val = JsonbArrayFromArray(&pstate, object);
-	} else if (object->IsObject()) {
-		val = JsonbObjectFromObject(&pstate, object);
+		val = JsonbArrayFromArray(&pstate, object, NULL);
+	} else if (object->IsObject() && !object->IsDate()) {
+		val = JsonbObjectFromObject(&pstate, object, NULL);
 	} else {
 		pushJsonbValue(&pstate, WJB_BEGIN_ARRAY, NULL);
 		JsonbFromValue(&pstate, object, WJB_ELEM);
@@ -840,12 +879,12 @@ ToScalarDatum(Handle<v8::Value> value, bool *isnull, plv8_type *type)
 		break;
 	case DATEOID:
 		if (value->IsDate())
-			return EpochToDate(value->NumberValue(isolate->GetCurrentContext()).ToChecked());
+			return EpochToDate(Handle<v8::Date>::Cast(value)->ValueOf());
 		break;
 	case TIMESTAMPOID:
 	case TIMESTAMPTZOID:
 		if (value->IsDate())
-			return EpochToTimestampTz(value->NumberValue(isolate->GetCurrentContext()).ToChecked());
+			return EpochToTimestampTz(Handle<v8::Date>::Cast(value)->ValueOf());
 		break;
 	case BYTEAOID:
 		{
@@ -908,7 +947,7 @@ ToScalarDatum(Handle<v8::Value> value, bool *isnull, plv8_type *type)
 	}
 
 	/* Use lexical cast for non-numeric types. */
-	CString		str(value);
+	CString		str(ToJSString(value));
 	Datum		result;
 
 	PG_TRY();
@@ -940,8 +979,6 @@ ToArrayDatum(Handle<v8::Value> value, bool *isnull, plv8_type *type)
 	int			ndims[1];
 	int			lbs[] = {1};
 	ArrayType  *result;
-	Isolate *isolate = Isolate::GetCurrent();
-	Local<Context>		context = isolate->GetCurrentContext();
 	Handle<v8::Object>	source;
 	plv8_type	elemtype = { 0 };
 
@@ -1004,7 +1041,7 @@ ToArrayDatum(Handle<v8::Value> value, bool *isnull, plv8_type *type)
 	nulls = (bool *) palloc(sizeof(bool) * length);
 	ndims[0] = length;
 	for (int i = 0; i < length; i++) {
-		Handle<v8::Value> elem = source->Get(context, i).ToLocalChecked();
+		Handle<v8::Value> elem = GetProperty(source, i);
 		if (type->is_composite)
 		{
 			values[i] = ToRecordDatum(elem, &nulls[i], type);
@@ -1181,8 +1218,6 @@ ToArrayValue(Datum datum, bool isnull, plv8_type *type)
 	Datum	   *values;
 	bool	   *nulls;
 	int			nelems;
-	Isolate *isolate = Isolate::GetCurrent();
-	Local<Context>		context = isolate->GetCurrentContext();
 
 	/*
 	 * If we can use an external array, do it instead.
@@ -1200,8 +1235,9 @@ ToArrayValue(Datum datum, bool isnull, plv8_type *type)
           		   ARR_ELEMTYPE(array)==INT8OID || ARR_ELEMTYPE(array)==FLOAT4OID ||
           		   ARR_ELEMTYPE(array)==FLOAT8OID) 
 			{
+				/* an empty array has no dimensions, so a shorter header */
 				int			data_bytes = ARR_SIZE(array) -
-										ARR_OVERHEAD_NONULLS(1);
+										ARR_OVERHEAD_NONULLS(ARR_NDIM(array));
 				return CreateExternalArray(ARR_DATA_PTR(array),
 									   type->ext_array,
 									   data_bytes);
@@ -1228,7 +1264,7 @@ ToArrayValue(Datum datum, bool isnull, plv8_type *type)
 	get_typlenbyvalalign(base.typid, &(base.len), &(base.byval), &(base.align));
 
 	for (int i = 0; i < nelems; i++)
-		result->Set(context, i, ToValue(values[i], nulls[i], &base)).Check();
+		SetProperty(result, i, ToValue(values[i], nulls[i], &base));
 
 	pfree(values);
 	pfree(nulls);
@@ -1417,10 +1453,18 @@ TimestampTzToEpoch(TimestampTz tm)
 static Datum
 EpochToTimestampTz(double epoch)
 {
+	if (isnan(epoch))
+		throw js_error("invalid Date");
+
 	epoch -= (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * 86400000.0;
 
 #ifdef HAVE_INT64_TIMESTAMP
-	return Int64GetDatum((int64) epoch * 1000);
+	Timestamp	result = (int64) epoch * 1000;
+
+	/* JS dates start long before the first one PostgreSQL supports */
+	if (!IS_VALID_TIMESTAMP(result))
+		throw js_error("timestamp out of range");
+	return TimestampGetDatum(result);
 #else
 	return Float8GetDatum(epoch / 1000.0);
 #endif
@@ -1444,14 +1488,97 @@ DateToEpoch(DateADT date)
 static Datum
 EpochToDate(double epoch)
 {
+	if (isnan(epoch))
+		throw js_error("invalid Date");
+
 	epoch -= (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * 86400000.0;
 
-#ifdef HAVE_INT64_TIMESTAMP
-	epoch = (epoch * 1000) / USECS_PER_DAY;
-#else
-    epoch = (epoch / 1000) / SECS_PER_DAY;
-#endif
-	PG_RETURN_DATEADT((DateADT) epoch);
+	/* Round down, so that times before 2000 don't end up on the next day. */
+	DateADT		result = (DateADT) floor(epoch / 86400000.0);
+
+	if (!IS_VALID_DATE(result))
+		throw js_error("date out of range");
+	return DateADTGetDatum(result);
+}
+
+Local<v8::Value>
+GetProperty(Local<Object> object, Local<v8::Value> key)
+{
+	Isolate			   *isolate = Isolate::GetCurrent();
+	TryCatch			try_catch(isolate);
+	Local<v8::Value>	result;
+
+	if (!object->Get(isolate->GetCurrentContext(), key).ToLocal(&result))
+		throw js_error(try_catch);
+	return result;
+}
+
+Local<v8::Value>
+GetProperty(Local<Object> object, uint32_t index)
+{
+	Isolate			   *isolate = Isolate::GetCurrent();
+	TryCatch			try_catch(isolate);
+	Local<v8::Value>	result;
+
+	if (!object->Get(isolate->GetCurrentContext(), index).ToLocal(&result))
+		throw js_error(try_catch);
+	return result;
+}
+
+void
+SetProperty(Local<Object> object, Local<v8::Value> key, Local<v8::Value> value)
+{
+	Isolate			   *isolate = Isolate::GetCurrent();
+	TryCatch			try_catch(isolate);
+
+	if (object->Set(isolate->GetCurrentContext(), key, value).IsNothing())
+		throw js_error(try_catch);
+}
+
+void
+SetProperty(Local<Object> object, uint32_t index, Local<v8::Value> value)
+{
+	Isolate			   *isolate = Isolate::GetCurrent();
+	TryCatch			try_catch(isolate);
+
+	if (object->Set(isolate->GetCurrentContext(), index, value).IsNothing())
+		throw js_error(try_catch);
+}
+
+Local<v8::String>
+ToJSString(Local<v8::Value> value)
+{
+	Isolate			   *isolate = Isolate::GetCurrent();
+	TryCatch			try_catch(isolate);
+	Local<v8::String>	result;
+
+	if (!value->ToString(isolate->GetCurrentContext()).ToLocal(&result))
+		throw js_error(try_catch);
+	return result;
+}
+
+int32
+ToInt32(Local<v8::Value> value)
+{
+	Isolate			   *isolate = Isolate::GetCurrent();
+	TryCatch			try_catch(isolate);
+	int32_t				result;
+
+	if (!value->Int32Value(isolate->GetCurrentContext()).To(&result))
+		throw js_error(try_catch);
+	return result;
+}
+
+int64
+ToInteger(Local<v8::Value> value)
+{
+	Isolate			   *isolate = Isolate::GetCurrent();
+	TryCatch			try_catch(isolate);
+	int64_t				result;
+
+	if (!value->IntegerValue(isolate->GetCurrentContext()).To(&result))
+		throw js_error(try_catch);
+	return result;
 }
 
 CString::CString(Handle<v8::Value> value) : m_utf8(Isolate::GetCurrent(), value)

@@ -53,6 +53,25 @@ Revision history for plv8
             - so do errors from cursor.fetch(), cursor.move() and
               cursor.close(), which had the same problem and were reported as
               "invalid transaction termination"
+            - fix backend crashes when JS code that runs while a value is being
+              converted (a getter, a proxy, toString() or valueOf()) throws,
+              and when a Symbol is given where a string or number is needed;
+              the error is now reported like any other
+            - the same for property setters
+            - fix a crash when converting a circular structure to jsonb
+            - fix a crash when a set-returning or window function is called
+              after the plv8 global has been replaced
+            - fix a crash when plv8_reset() is called from inside a plv8
+              function; that is now an error
+            - fix an empty array passed as one of the plv8_*array domains
+              failing with "Out of memory error"
+            - fix dates before 2000-01-01 being rounded up to the next day
+              when a JS Date with a time is converted to a date
+            - converting an invalid Date to a date or timestamp is now an
+              error, instead of resulting in 2000-01-01; this includes Dates
+              made from infinity, which JS cannot represent
+            - fix Dates in arrays and on the top level becoming {} in jsonb
+            - return rows from MERGE ... RETURNING on postgres 17 and later
             - fix returning values from functions declared to return one of
               the plv8_*array domains
 

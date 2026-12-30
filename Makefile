@@ -79,7 +79,8 @@ DATA_built = plv8.sql
 REGRESS = init-extension plv8 plv8-errors scalar_args inline json startup_pre startup varparam json_conv \
 		  jsonb_conv window guc es6 arraybuffer composites currentresource startup_perms bytea find_function_perms \
 		  memory_limits reset show array_spread regression procedure security_definer spi_reentry \
-		  wrapper_receiver fast_array_uaf value_lifetime signals
+		  wrapper_receiver fast_array_uaf value_lifetime signals \
+		  conversion_errors
 
 ifndef BIGINT_GRACEFUL
 	REGRESS += bigint

@@ -120,7 +120,6 @@ static Handle<v8::Value>
 SPIResultToValue(int status)
 {
 	Isolate* isolate = Isolate::GetCurrent();
-	Local<Context>		context = isolate->GetCurrentContext();
 	Local<v8::Value>	result;
 
 	if (status < 0) {
@@ -143,6 +142,9 @@ SPIResultToValue(int status)
 	case SPI_OK_INSERT_RETURNING:
 	case SPI_OK_DELETE_RETURNING:
 	case SPI_OK_UPDATE_RETURNING:
+#if PG_VERSION_NUM >= 170000
+	case SPI_OK_MERGE_RETURNING:
+#endif
 	{
 		/*
 		 * Snapshot the row count, tuple descriptor and tuple table up
@@ -161,7 +163,7 @@ SPIResultToValue(int status)
 		Local<Array>	rows = Array::New(isolate, nrows);
 
 		for (int r = 0; r < nrows; r++)
-			rows->Set(context, r, conv.ToValue(tuptable->vals[r])).Check();
+			SetProperty(rows, r, conv.ToValue(tuptable->vals[r]));
 
 		result = rows;
 
@@ -215,7 +217,7 @@ JSONObject::JSONObject()
 	Isolate* isolate = v8::Isolate::GetCurrent();
 	Handle<Context> context = isolate->GetCurrentContext();
 	Handle<Object> global = context->Global();
-	MaybeLocal<v8::Object> maybeJson = global->Get(context, v8::String::NewFromUtf8(isolate, "JSON").ToLocalChecked()).ToLocalChecked()->ToObject(isolate->GetCurrentContext());
+	MaybeLocal<v8::Object> maybeJson = GetProperty(global, v8::String::NewFromUtf8(isolate, "JSON").ToLocalChecked())->ToObject(isolate->GetCurrentContext());
 	if (maybeJson.IsEmpty())
 		throw js_error("JSON not found");
 	m_json = maybeJson.ToLocalChecked();
@@ -230,7 +232,7 @@ JSONObject::Parse(Handle<v8::Value> str)
 	Isolate* isolate = v8::Isolate::GetCurrent();
 	Handle<Context> context = isolate->GetCurrentContext();
 	Handle<Function> parse_func =
-		Handle<Function>::Cast(m_json->Get(context, v8::String::NewFromUtf8(isolate, "parse").ToLocalChecked()).ToLocalChecked());
+		Handle<Function>::Cast(GetProperty(m_json, v8::String::NewFromUtf8(isolate, "parse").ToLocalChecked()));
 
 	if (parse_func.IsEmpty())
 		throw js_error("JSON.parse() not found");
@@ -249,9 +251,8 @@ Handle<v8::Value>
 JSONObject::Stringify(Handle<v8::Value> val)
 {
 	Isolate* isolate = v8::Isolate::GetCurrent();
-	Handle<Context> context = isolate->GetCurrentContext();
 	Handle<Function> stringify_func =
-		Handle<Function>::Cast(m_json->Get(context, v8::String::NewFromUtf8(isolate, "stringify").ToLocalChecked()).ToLocalChecked());
+		Handle<Function>::Cast(GetProperty(m_json, v8::String::NewFromUtf8(isolate, "stringify").ToLocalChecked()));
 
 	if (stringify_func.IsEmpty())
 		throw js_error("JSON.stringify() not found");
@@ -390,17 +391,17 @@ plv8_FunctionInvoker(const FunctionCallbackInfo<v8::Value> &args) throw()
 		FreeErrorData(edata);
 
 		Handle<v8::Object> err = Exception::Error(message)->ToObject(isolate->GetCurrentContext()).ToLocalChecked();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "sqlerrcode").ToLocalChecked(), sqlerrcode).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "schema_name").ToLocalChecked(), schema_name).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "table_name").ToLocalChecked(), table_name).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "column_name").ToLocalChecked(), column_name).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "datatype_name").ToLocalChecked(), datatype_name).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "constraint_name").ToLocalChecked(), constraint_name).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "detail").ToLocalChecked(), detail).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "hint").ToLocalChecked(), hint).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "context").ToLocalChecked(), sql_context).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "internalquery").ToLocalChecked(), internalquery).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "code").ToLocalChecked(), code).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "sqlerrcode").ToLocalChecked(), sqlerrcode).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "schema_name").ToLocalChecked(), schema_name).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "table_name").ToLocalChecked(), table_name).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "column_name").ToLocalChecked(), column_name).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "datatype_name").ToLocalChecked(), datatype_name).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "constraint_name").ToLocalChecked(), constraint_name).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "detail").ToLocalChecked(), detail).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "hint").ToLocalChecked(), hint).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "context").ToLocalChecked(), sql_context).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "internalquery").ToLocalChecked(), internalquery).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "code").ToLocalChecked(), code).Check();
 
 		args.GetReturnValue().Set(isolate->ThrowException(err));
 	}
@@ -420,7 +421,7 @@ plv8_Elog(const FunctionCallbackInfo<v8::Value>& args)
 		return;
 	}
 
-	int	elevel = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+	int	elevel = ToInt32(args[0]);
 	switch (elevel)
 	{
 	case DEBUG5:
@@ -512,6 +513,21 @@ value_get_datum(Handle<v8::Value> value, Oid typid, char *isnull)
 	}
 }
 
+/*
+ * Get a query parameter.  Like value_get_datum(), this raises errors as
+ * PostgreSQL errors, as it is called inside PG_TRY.
+ */
+static Local<v8::Value>
+get_param(Handle<Array> params, int i)
+{
+	try
+	{
+		return GetProperty(params, i);
+	}
+	catch (js_error& e){ e.rethrow(); }
+	catch (pg_error& e){ e.rethrow(); }
+}
+
 static int
 plv8_execute_params(const char *sql, Handle<Array> params)
 {
@@ -521,8 +537,6 @@ plv8_execute_params(const char *sql, Handle<Array> params)
 	int				nparam = params->Length();
 	Datum		   *values = (Datum *) palloc(sizeof(Datum) * nparam);
 	char		   *nulls = (char *) palloc(sizeof(char) * nparam);
-	Isolate *isolate = Isolate::GetCurrent();
-	Handle<Context> context = isolate->GetCurrentContext();
 
 /*
  * Since 9.0, SPI may have the parser deduce the parameter types.  In prior
@@ -540,7 +554,7 @@ plv8_execute_params(const char *sql, Handle<Array> params)
 				parstate.numParams, nparam);
 	for (int i = 0; i < nparam; i++)
 	{
-		Handle<v8::Value>	param = params->Get(context, i).ToLocalChecked();
+		Handle<v8::Value>	param = get_param(params, i);
 		values[i] = value_get_datum(param,
 								  parstate.paramTypes[i], &nulls[i]);
 	}
@@ -555,12 +569,10 @@ plv8_execute_params(const char *sql, Handle<Array> params)
 static Handle<Array>
 convertArgsToArray(const FunctionCallbackInfo<v8::Value> &args, int start, int downshift)
 {
-	Isolate *isolate = Isolate::GetCurrent();
-	Handle<Context> context = isolate->GetCurrentContext();
 	Local<Array> result = Array::New(args.GetIsolate(), args.Length() - start);
 	for (int i = start; i < args.Length(); i++)
 	{
-		result->Set(context, i - downshift, args[i]).Check();
+		SetProperty(result, i - downshift, args[i]);
 	}
 	return result;
 }
@@ -619,7 +631,6 @@ static void
 plv8_Prepare(const FunctionCallbackInfo<v8::Value> &args)
 {
 	Isolate *		isolate = args.GetIsolate();
-	Handle<Context> context = isolate->GetCurrentContext();
 	SPIPlanPtr		initial = NULL, saved;
 	CString			sql(args[0]);
 	Handle<Array>	array;
@@ -639,7 +650,7 @@ plv8_Prepare(const FunctionCallbackInfo<v8::Value> &args)
 
 	for (int i = 0; i < arraylen; i++)
 	{
-		CString			typestr(array->Get(context, i).ToLocalChecked());
+		CString			typestr(ToJSString(GetProperty(array, i)));
 		int32			typemod;
 
 		/*
@@ -849,11 +860,10 @@ plv8_convert_plan_params(Handle<Array> params, SPIPlanPtr plan,
 {
 	int			nparam = params.IsEmpty() ? 0 :
 		(parstate ? parstate->numParams : SPI_getargcount(plan));
-	Local<Context> context = Isolate::GetCurrent()->GetCurrentContext();
 
 	for (int i = 0; i < nparam; i++)
 	{
-		Handle<v8::Value>	param = params->Get(context, i).ToLocalChecked();
+		Handle<v8::Value>	param = get_param(params, i);
 		Oid					typid = parstate ? parstate->paramTypes[i] :
 											   SPI_getargtypeid(plan, i);
 
@@ -1120,7 +1130,6 @@ static void
 plv8_CursorFetch(const FunctionCallbackInfo<v8::Value> &args)
 {
 	Isolate*			isolate = args.GetIsolate();
-	Handle<Context> context = isolate->GetCurrentContext();
 	Handle<v8::Object>	self = args.This();
 
 	plv8_CheckCursorObject(self);
@@ -1136,7 +1145,7 @@ plv8_CursorFetch(const FunctionCallbackInfo<v8::Value> &args)
 	if (args.Length() >= 1)
 	{
 		wantarray = true;
-		nfetch = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+		nfetch = ToInt32(args[0]);
 
 		if (nfetch < 0)
 		{
@@ -1192,7 +1201,7 @@ plv8_CursorFetch(const FunctionCallbackInfo<v8::Value> &args)
 		{
 			Handle<Array> array = Array::New(isolate);
 			for (unsigned int i = 0; i < nfetched; i++)
-				array->Set(context, i, conv.ToValue(tuptable->vals[i])).Check();
+				SetProperty(array, i, conv.ToValue(tuptable->vals[i]));
 			args.GetReturnValue().Set(array);
 			SPI_freetuptable(tuptable);
 			return;
@@ -1226,7 +1235,7 @@ plv8_CursorMove(const FunctionCallbackInfo<v8::Value>& args)
 		return;
 	}
 
-	nmove = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+	nmove = ToInt32(args[0]);
 	if (nmove < 0)
 	{
 		nmove = -nmove;
@@ -1354,7 +1363,7 @@ plv8_FindFunction(const FunctionCallbackInfo<v8::Value>& args)
 		args.GetReturnValue().Set(Undefined(isolate));
 		return;
 	}
-	CString				signature(args[0]);
+	CString				signature(ToJSString(args[0]));
 	Local<Function>		func;
 	// Stack-allocate FunctionCallInfoBaseData with
 	// space for 2 arguments:
@@ -1513,7 +1522,7 @@ plv8_WinGetPartitionLocal(const FunctionCallbackInfo<v8::Value>& args)
 	if (args.Length() < 1)
 		size = 1000; /* default 1K */
 	else {
-		const int input_size = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+		const int input_size = ToInt32(args[0]);
 		if (input_size < 0) {
 			args.GetReturnValue().Set(isolate->ThrowException(v8::String::NewFromUtf8(args.GetIsolate(), "allocation size cannot be negative").ToLocalChecked()));
 			return;
@@ -1655,7 +1664,7 @@ plv8_WinSetMarkPosition(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(isolate));
 		return;
         }
-	int64		markpos = args[0]->IntegerValue(isolate->GetCurrentContext()).ToChecked();
+	int64		markpos = ToInteger(args[0]);
 
 	PG_TRY();
 	{
@@ -1682,8 +1691,8 @@ plv8_WinRowsArePeers(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(isolate));
 		return;
 	}
-	int64		pos1 = args[0]->IntegerValue(isolate->GetCurrentContext()).ToChecked();
-	int64		pos2 = args[1]->IntegerValue(isolate->GetCurrentContext()).ToChecked();
+	int64		pos1 = ToInteger(args[0]);
+	int64		pos2 = ToInteger(args[1]);
 	bool		res = false;
 
 	PG_TRY();
@@ -1710,9 +1719,9 @@ plv8_WinGetFuncArgInPartition(const FunctionCallbackInfo<v8::Value>& args)
 	/* Since we return undefined in "isout" case, throw if arg isn't enough. */
 	if (args.Length() < 4)
 		throw js_error("argument not enough");
-	int			argno = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
-	int			relpos = args[1]->Int32Value(isolate->GetCurrentContext()).ToChecked();
-	int			seektype = args[2]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+	int			argno = ToInt32(args[0]);
+	int			relpos = ToInt32(args[1]);
+	int			seektype = ToInt32(args[2]);
 	bool		set_mark = args[3]->BooleanValue(isolate);
 	bool		isnull, isout;
 	Datum		res;
@@ -1757,9 +1766,9 @@ plv8_WinGetFuncArgInFrame(const FunctionCallbackInfo<v8::Value>& args)
 	/* Since we return undefined in "isout" case, throw if arg isn't enough. */
 	if (args.Length() < 4)
 		throw js_error("argument not enough");
-	int			argno = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
-	int			relpos = args[1]->Int32Value(isolate->GetCurrentContext()).ToChecked();
-	int			seektype = args[2]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+	int			argno = ToInt32(args[0]);
+	int			relpos = ToInt32(args[1]);
+	int			seektype = ToInt32(args[2]);
 	bool		set_mark = args[3]->BooleanValue(isolate);
 	bool		isnull, isout;
 	Datum		res;
@@ -1805,7 +1814,7 @@ plv8_WinGetFuncArgCurrent(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(isolate));
 		return;
         }
-	int			argno = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+	int			argno = ToInt32(args[0]);
 	bool		isnull;
 	Datum		res;
 
@@ -1838,7 +1847,7 @@ plv8_QuoteLiteral(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(args.GetIsolate()));
 		return;
 	}
-	CString			instr(args[0]);
+	CString			instr(ToJSString(args[0]));
 	char		   *result;
 
 	PG_TRY();
@@ -1864,7 +1873,7 @@ plv8_QuoteNullable(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(args.GetIsolate()));
 		return;
 	}
-	CString			instr(args[0]);
+	CString			instr(ToJSString(args[0]));
 	char		   *result;
 
 	if (args[0]->IsNull() || args[0]->IsUndefined()) {
@@ -1895,7 +1904,7 @@ plv8_QuoteIdent(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(args.GetIsolate()));
 		return;
 	}
-	CString			instr(args[0]);
+	CString			instr(ToJSString(args[0]));
 	const char	   *result;
 
 	PG_TRY();
@@ -1938,9 +1947,9 @@ void GetMemoryInfo(v8::Local<v8::Object> obj) {
 	Local<v8::Value> used = Local<v8::Value>::New(isolate, Number::New(isolate, v8_heap_stats.used_heap_size()));
 	Local<v8::Value> external = Local<v8::Value>::New(isolate, Number::New(isolate, v8_heap_stats.external_memory()));
 
-	obj->Set(context, v8::String::NewFromUtf8(isolate, "total_heap_size").ToLocalChecked(), total).Check();
-	obj->Set(context, v8::String::NewFromUtf8(isolate, "used_heap_size").ToLocalChecked(), used).Check();
-	obj->Set(context, v8::String::NewFromUtf8(isolate, "external_memory").ToLocalChecked(), external).Check();
+	obj->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "total_heap_size").ToLocalChecked(), total).Check();
+	obj->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "used_heap_size").ToLocalChecked(), used).Check();
+	obj->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "external_memory").ToLocalChecked(), external).Check();
 }
 
 static void

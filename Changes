@@ -36,6 +36,25 @@ Revision history for plv8
               never noticed it had already been put back, so a signal
               arriving during any later call's JS execution reached
               PostgreSQL's own handler directly instead of interrupting it
+            - fix a use-after-free when a plan prepared without explicit
+              parameter types is kept (e.g. in a JS global) and used after the
+              call that prepared it
+            - fix a use-after-free when plan.free() is called while the plan
+              is being used, from a parameter's conversion or from the query
+              itself; the plan is now freed once it is no longer in use
+            - fix a use-after-free when a window object is kept and used after
+              its window function call has ended; that is now an error
+            - fix an out-of-bounds read when converting a string containing
+              \u0000 to jsonb; it is now rejected like jsonb input does
+            - a parameter that plan.execute() or plan.cursor() cannot convert
+              now throws an exception that JS can catch
+            - so does an unknown type passed to plv8.prepare(); that error
+              used to bypass V8 and could crash the backend later on
+            - so do errors from cursor.fetch(), cursor.move() and
+              cursor.close(), which had the same problem and were reported as
+              "invalid transaction termination"
+            - fix returning values from functions declared to return one of
+              the plv8_*array domains
 
 3.2.5       2026-09-20
             - fix crash when a cached function is run as a different user via

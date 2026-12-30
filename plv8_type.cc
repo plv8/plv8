@@ -424,6 +424,38 @@ TimeAs8601 (double millis) {
 	return buf;
 }
 
+/*
+ * Fill in a jbvString from a JS string.  The length has to be that of the
+ * converted copy, not of the UTF-8 original: they differ when the database
+ * encoding is not UTF-8.  An embedded NUL cannot be represented in jsonb (or
+ * in the NUL-terminated copy), so reject it the way jsonb_in() does.
+ */
+static void
+SetJsonbString(JsonbValue *val, const v8::String::Utf8Value &utf8)
+{
+	PG_TRY();
+	{
+		if (*utf8 != NULL && strlen(*utf8) != (size_t) utf8.length())
+			ereport(ERROR,
+					(errcode(ERRCODE_UNTRANSLATABLE_CHARACTER),
+					 errmsg("unsupported Unicode escape sequence"),
+					 errdetail("\\u0000 cannot be converted to text.")));
+	}
+	PG_CATCH();
+	{
+		throw pg_error();
+	}
+	PG_END_TRY();
+
+	char	   *str = ToCStringCopy(utf8);
+
+	if (str == NULL)
+		throw js_error("could not convert value to string");
+	val->type = jbvString;
+	val->val.string.val = str;
+	val->val.string.len = strlen(str);
+}
+
 static JsonbValue *
 #if PG_VERSION_NUM >= 190000
 JsonbFromValue(JsonbInState *pstate, Local<v8::Value> value, JsonbIteratorToken type) {
@@ -436,10 +468,8 @@ JsonbFromValue(JsonbParseState **pstate, Local<v8::Value> value, JsonbIteratorTo
 
 	// if the token type is a key, the only valid value is jbvString
 	if (type == WJB_KEY) {
-		val.type = jbvString;
 		v8::String::Utf8Value utf8(isolate, value->ToString(context).ToLocalChecked());
-		val.val.string.val = ToCStringCopy(utf8);
-		val.val.string.len = utf8.length();
+		SetJsonbString(&val, utf8);
 	} else {
 		if (value->IsBoolean()) {
 			val.type = jbvBool;
@@ -449,10 +479,8 @@ JsonbFromValue(JsonbParseState **pstate, Local<v8::Value> value, JsonbIteratorTo
 		} else if (value->IsUndefined()) {
 			return NULL;
 		} else if (value->IsString()) {
-			val.type = jbvString;
 			v8::String::Utf8Value utf8(isolate, value->ToString(context).ToLocalChecked());
-			val.val.string.val = ToCStringCopy(utf8);
-			val.val.string.len = utf8.length();
+			SetJsonbString(&val, utf8);
 		} else if (value->IsNumber()) {
 			if (value->IsInt32()) {
 				int32 iv = value->Int32Value(context).ToChecked();
@@ -479,10 +507,8 @@ JsonbFromValue(JsonbParseState **pstate, Local<v8::Value> value, JsonbIteratorTo
 			}
 		} else {
 			LogType(value, false);
-			val.type = jbvString;
 			v8::String::Utf8Value utf8(isolate, value->ToString(context).ToLocalChecked());
-			val.val.string.val = ToCStringCopy(utf8);
-			val.val.string.len = utf8.length();
+			SetJsonbString(&val, utf8);
 		}
 	}
 
@@ -590,6 +616,7 @@ ConvertObject(Local<v8::Object> object) {
 #endif
   JsonbValue *val;
 
+	try {
 	if (object->IsArray()) {
 		val = JsonbArrayFromArray(&pstate, object);
 	} else if (object->IsObject()) {
@@ -604,6 +631,14 @@ ConvertObject(Local<v8::Object> object) {
 		val = pushJsonbValue(&pstate, WJB_END_ARRAY, NULL);
 #endif
                 val->val.array.rawScalar = true;
+	}
+	} catch (...) {
+		/*
+		 * Don't leave the caller in our context.  It isn't deleted here, as
+		 * the error's message may live in it; it goes away with its parent.
+		 */
+		MemoryContextSwitchTo(oldcontext);
+		throw;
 	}
 
 	MemoryContextSwitchTo(oldcontext);
@@ -908,11 +943,32 @@ ToArrayDatum(Handle<v8::Value> value, bool *isnull, plv8_type *type)
 	Isolate *isolate = Isolate::GetCurrent();
 	Local<Context>		context = isolate->GetCurrentContext();
 	Handle<v8::Object>	source;
+	plv8_type	elemtype = { 0 };
 
 	if (value->IsUndefined() || value->IsNull())
 	{
 		*isnull = true;
 		return (Datum) 0;
+	}
+
+	/*
+	 * For an ordinary array type, "type" already describes the element type.
+	 * The external array domains keep the domain's own type instead, so look
+	 * up their element type to convert the elements and build the array.
+	 */
+	if (type->ext_array)
+	{
+		PG_TRY();
+		{
+			plv8_fill_type(&elemtype, get_element_type(getBaseType(type->typid)),
+						   type->fn_input.fn_mcxt);
+		}
+		PG_CATCH();
+		{
+			throw pg_error();
+		}
+		PG_END_TRY();
+		type = &elemtype;
 	}
 
 	if (value->IsTypedArray())
@@ -927,16 +983,8 @@ ToArrayDatum(Handle<v8::Value> value, bool *isnull, plv8_type *type)
 		 * through V8's own indexed Get(), rather than ever trusting a
 		 * PostgreSQL pointer squirreled away at array-creation time: see
 		 * CreateExternalArray() for why no such pointer is kept at all.
-		 *
-		 * The element type being returned: for an ordinary array type,
-		 * type->typid is already the element type; the external array
-		 * domains keep the domain's own type instead.
 		 */
-		Oid			dest_elemtype = type->ext_array ?
-								get_element_type(getBaseType(type->typid)) :
-								type->typid;
-
-		if (!ExternalArrayMatchesElementType(value, dest_elemtype))
+		if (!ExternalArrayMatchesElementType(value, type->typid))
 			throw js_error("value is not an Array");
 
 		source = Handle<v8::Object>::Cast(value);

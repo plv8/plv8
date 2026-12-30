@@ -196,6 +196,16 @@ public:
 };
 
 /*
+ * Window function calls that are currently executing.  A window object only
+ * holds a raw FunctionCallInfo, and a script can keep the object (in a
+ * global, say) long after that call has ended, so its methods must check
+ * that the call is still active before touching the pointer.
+ */
+extern size_t PushActiveWindowCall(FunctionCallInfo fcinfo);
+extern void PopActiveWindowCall(size_t depth);
+extern bool IsActiveWindowCall(FunctionCallInfo fcinfo);
+
+/*
  * Check if this is a window function call.  If so, we store fcinfo
  * in plv8 object for API to use it.  It would be possible to do it
  * in the normal function cases, but currently nobody is using it
@@ -208,6 +218,7 @@ private:
 	WindowObject			m_winobj;
 	v8::Handle<v8::Object>	m_plv8obj;
 	v8::Handle<v8::Value>	m_prev_fcinfo;
+	size_t					m_depth = 0;
 
 public:
 	WindowFunctionSupport(v8::Handle<v8::Context> context,
@@ -227,6 +238,7 @@ public:
 			m_prev_fcinfo = m_plv8obj->GetInternalField(PLV8_INTNL_FCINFO);
 			m_plv8obj->SetInternalField(PLV8_INTNL_FCINFO,
 					v8::External::New(context->GetIsolate(), fcinfo));
+			m_depth = PushActiveWindowCall(fcinfo);
 		}
 	}
 	bool IsWindowCall() { return WindowObjectIsValid(m_winobj); }
@@ -236,6 +248,7 @@ public:
 		/* Restore the previous fcinfo if we saved. */
 		if (WindowObjectIsValid(m_winobj))
 		{
+			PopActiveWindowCall(m_depth);
 			m_plv8obj->SetInternalField(PLV8_INTNL_FCINFO, m_prev_fcinfo);
 		}
 	}

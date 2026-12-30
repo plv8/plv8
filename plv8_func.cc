@@ -16,6 +16,7 @@ extern "C" {
 #include "parser/parse_type.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "nodes/memnodes.h"
 } // extern "C"
 
@@ -641,20 +642,43 @@ plv8_Prepare(const FunctionCallbackInfo<v8::Value> &args)
 		CString			typestr(array->Get(context, i).ToLocalChecked());
 		int32			typemod;
 
+		/*
+		 * An error here (e.g. an unknown type) must not longjmp through the
+		 * V8 frames above us: that skips destructors and leaves the isolate
+		 * with a corrupt stack, which crashes it later on.
+		 */
+		PG_TRY();
+		{
 #if PG_VERSION_NUM >= 160000
-		parseTypeString(typestr, &types[i], &typemod, NULL);
+			parseTypeString(typestr, &types[i], &typemod, NULL);
 #else
-		parseTypeString(typestr, &types[i], &typemod, false);
+			parseTypeString(typestr, &types[i], &typemod, false);
 #endif
+		}
+		PG_CATCH();
+		{
+			throw pg_error();
+		}
+		PG_END_TRY();
 	}
 
 	PG_TRY();
 	{
 		if (args.Length() == 1)
 		{
-			parstate =
-				(plv8_param_state *) palloc0(sizeof(plv8_param_state));
-			parstate->memcontext = CurrentMemoryContext;
+			/*
+			 * The saved plan keeps pointing at parstate (it is needed again
+			 * to re-analyze the query) and so does the JS plan object, both
+			 * of which can outlive this call.  Give it a context of its own,
+			 * which is made permanent below once nothing can fail anymore.
+			 */
+			MemoryContext	parcxt = AllocSetContextCreate(CurrentMemoryContext,
+														   "PLv8 plan parameters",
+														   ALLOCSET_SMALL_SIZES);
+
+			parstate = (plv8_param_state *)
+				MemoryContextAllocZero(parcxt, sizeof(plv8_param_state));
+			parstate->memcontext = parcxt;
 			initial = SPI_prepare_params(sql, plv8_variable_param_setup,
 										 parstate, 0);
 		}
@@ -662,6 +686,8 @@ plv8_Prepare(const FunctionCallbackInfo<v8::Value> &args)
 		initial = SPI_prepare(sql, arraylen, types);
 		saved = SPI_saveplan(initial);
 		SPI_freeplan(initial);
+		if (parstate)
+			MemoryContextSetParent(parstate->memcontext, TopMemoryContext);
 	}
 	PG_CATCH();
 	{
@@ -746,13 +772,102 @@ plv8_CheckPlv8Object(Handle<v8::Object> self)
 }
 
 /*
+ * Free a saved plan along with its parameter state.
+ */
+static int
+plv8_release_plan(SPIPlanPtr plan, plv8_param_state *parstate)
+{
+	int			status = 0;
+
+	if (plan)
+		status = SPI_freeplan(plan);
+	if (parstate)
+		MemoryContextDelete(parstate->memcontext);
+	return status;
+}
+
+/*
+ * Marks a plan as being used for the lifetime of the object.  Using a plan
+ * can run arbitrary JS, by converting its parameters or through the query
+ * itself, and that JS can call plan.free() on the very same plan.  In that
+ * case the plan is only released when its outermost use ends.
+ *
+ * PostgreSQL errors must not be allowed to longjmp out of such a scope.
+ */
+class PlanUseScope
+{
+private:
+	SPIPlanPtr			m_plan;
+	plv8_param_state   *m_parstate;
+	bool				m_free;
+	PlanUseScope	   *m_prev;
+	static PlanUseScope *s_head;
+
+	PlanUseScope(const PlanUseScope&);
+	PlanUseScope& operator = (const PlanUseScope&);
+
+public:
+	PlanUseScope(SPIPlanPtr plan, plv8_param_state *parstate)
+		: m_plan(plan), m_parstate(parstate), m_free(false), m_prev(s_head)
+	{
+		s_head = this;
+	}
+	~PlanUseScope()
+	{
+		s_head = m_prev;
+		if (m_free)
+			plv8_release_plan(m_plan, m_parstate);
+	}
+
+	/* Returns false if the plan isn't in use, so can be freed right away. */
+	static bool DeferFree(SPIPlanPtr plan)
+	{
+		PlanUseScope   *outermost = NULL;
+
+		if (plan == NULL)
+			return false;
+		for (PlanUseScope *use = s_head; use != NULL; use = use->m_prev)
+		{
+			if (use->m_plan == plan)
+				outermost = use;
+		}
+		if (outermost)
+			outermost->m_free = true;
+		return outermost != NULL;
+	}
+};
+
+PlanUseScope *PlanUseScope::s_head = NULL;
+
+/*
+ * Convert the arguments of plan.execute() or plan.cursor() to the types the
+ * plan expects.  Raises PostgreSQL errors, so call it inside PG_TRY.
+ */
+static void
+plv8_convert_plan_params(Handle<Array> params, SPIPlanPtr plan,
+						 plv8_param_state *parstate, Datum *values, char *nulls)
+{
+	int			nparam = params.IsEmpty() ? 0 :
+		(parstate ? parstate->numParams : SPI_getargcount(plan));
+	Local<Context> context = Isolate::GetCurrent()->GetCurrentContext();
+
+	for (int i = 0; i < nparam; i++)
+	{
+		Handle<v8::Value>	param = params->Get(context, i).ToLocalChecked();
+		Oid					typid = parstate ? parstate->paramTypes[i] :
+											   SPI_getargtypeid(plan, i);
+
+		values[i] = value_get_datum(param, typid, &nulls[i]);
+	}
+}
+
+/*
  * plan.cursor(args, ...)
  */
 static void
 plv8_PlanCursor(const FunctionCallbackInfo<v8::Value> &args)
 {
 	Isolate *			isolate = args.GetIsolate();
-	Handle<Context> context = isolate->GetCurrentContext();
 	Handle<v8::Object>	self = args.This();
 	SPIPlanPtr			plan;
 	Datum			   *values = NULL;
@@ -813,17 +928,30 @@ plv8_PlanCursor(const FunctionCallbackInfo<v8::Value> &args)
 		nulls = (char *) palloc(sizeof(char) * nparam);
 	}
 
-	for (int i = 0; i < nparam; i++)
+	/* Converting the parameters runs JS, which may free the plan. */
+	PlanUseScope		plan_use(plan, parstate);
+
+	/*
+	 * Convert in a subtransaction, so that a conversion error can be caught
+	 * here and turned into a JS exception.  Left alone, it would longjmp past
+	 * plan_use's destructor and the V8 frames above us.
+	 */
+	if (nparam > 0)
 	{
-		Handle<v8::Value>	param = params->Get(context, i).ToLocalChecked();
-		Oid					typid;
+		SubTranBlock		subtran;
 
-		if (parstate)
-			typid = parstate->paramTypes[i];
-		else
-			typid = SPI_getargtypeid(plan, i);
-
-		values[i] = value_get_datum(param, typid, &nulls[i]);
+		PG_TRY();
+		{
+			subtran.enter();
+			plv8_convert_plan_params(params, plan, parstate, values, nulls);
+		}
+		PG_CATCH();
+		{
+			subtran.exit(false);
+			throw pg_error();
+		}
+		PG_END_TRY();
+		subtran.exit(true);
 	}
 
 	PG_TRY();
@@ -868,9 +996,6 @@ plv8_PlanExecute(const FunctionCallbackInfo<v8::Value> &args)
 	SubTranBlock		subtran;
 	int					status;
 	plv8_param_state   *parstate = NULL;
-	Isolate *		isolate = args.GetIsolate();
-	Local<Context>		context = isolate->GetCurrentContext();
-
 
 	plv8_CheckPlanObject(self);
 
@@ -914,38 +1039,38 @@ plv8_PlanExecute(const FunctionCallbackInfo<v8::Value> &args)
 		nulls = (char *) palloc(sizeof(char) * nparam);
 	}
 
-	for (int i = 0; i < nparam; i++)
 	{
-		Handle<v8::Value>	param = params->Get(context, i).ToLocalChecked();
-		Oid					typid;
+		/*
+		 * Both converting the parameters and running the query can run JS
+		 * that frees the plan.
+		 */
+		PlanUseScope		plan_use(plan, parstate);
 
-		if (parstate)
-			typid = parstate->paramTypes[i];
-		else
-			typid = SPI_getargtypeid(plan, i);
-
-		values[i] = value_get_datum(param, typid, &nulls[i]);
-	}
-
-	PG_TRY();
-	{
-		subtran.enter();
-		if (parstate)
+		PG_TRY();
 		{
-			ParamListInfo	paramLI;
+			subtran.enter();
+			/*
+			 * Convert inside PG_TRY: a conversion error must not longjmp past
+			 * plan_use's destructor and the V8 frames above us.
+			 */
+			plv8_convert_plan_params(params, plan, parstate, values, nulls);
+			if (parstate)
+			{
+				ParamListInfo	paramLI;
 
-			paramLI = plv8_setup_variable_paramlist(parstate, values, nulls);
-			status = SPI_execute_plan_with_paramlist(plan, paramLI, false, 0);
+				paramLI = plv8_setup_variable_paramlist(parstate, values, nulls);
+				status = SPI_execute_plan_with_paramlist(plan, paramLI, false, 0);
+			}
+			else
+				status = SPI_execute_plan(plan, values, nulls, false, 0);
 		}
-		else
-			status = SPI_execute_plan(plan, values, nulls, false, 0);
+		PG_CATCH();
+		{
+			subtran.exit(false);
+			throw pg_error();
+		}
+		PG_END_TRY();
 	}
-	PG_CATCH();
-	{
-		subtran.exit(false);
-		throw pg_error();
-	}
-	PG_END_TRY();
 
 	subtran.exit(true);
 
@@ -975,17 +1100,15 @@ plv8_PlanFree(const FunctionCallbackInfo<v8::Value> &args)
 	plan = static_cast<SPIPlanPtr>(
 			Handle<External>::Cast(self->GetInternalField(0))->Value());
 
-	if (plan)
-		status = SPI_freeplan(plan);
-
-	self->SetInternalField(0, External::New(isolate, 0));
-
 	parstate = static_cast<plv8_param_state *>(
 			Handle<External>::Cast(self->GetInternalField(1))->Value());
 
-	if (parstate)
-		pfree(parstate);
+	self->SetInternalField(0, External::New(isolate, 0));
 	self->SetInternalField(1, External::New(isolate, 0));
+
+	/* If the plan is being executed right now, it is freed after that. */
+	if (!PlanUseScope::DeferFree(plan))
+		status = plv8_release_plan(plan, parstate);
 
 	args.GetReturnValue().Set(Int32::New(isolate, status));
 }
@@ -1021,17 +1144,24 @@ plv8_CursorFetch(const FunctionCallbackInfo<v8::Value> &args)
 			forward = false;
 		}
 	}
+	/*
+	 * As in plv8.execute(), use a subtransaction, so that an error can be
+	 * turned into a JS exception and the function can carry on after it.
+	 */
+	SubTranBlock		subtran;
+
 	PG_TRY();
 	{
+		subtran.enter();
 		SPI_cursor_fetch(cursor, forward, nfetch);
 	}
 	PG_CATCH();
 	{
-		SPI_rollback();
-		SPI_finish();
+		subtran.exit(false);
 		throw pg_error();
 	}
 	PG_END_TRY();
+	subtran.exit(true);
 
 	if (SPI_processed > 0)
 	{
@@ -1103,17 +1233,20 @@ plv8_CursorMove(const FunctionCallbackInfo<v8::Value>& args)
 		forward = false;
 	}
 
+	SubTranBlock		subtran;
+
 	PG_TRY();
 	{
+		subtran.enter();
 		SPI_cursor_move(cursor, forward, nmove);
 	}
 	PG_CATCH();
 	{
-		SPI_rollback();
-		SPI_finish();
+		subtran.exit(false);
 		throw pg_error();
 	}
 	PG_END_TRY();
+	subtran.exit(true);
 
 	args.GetReturnValue().Set(Undefined(isolate));
 }
@@ -1133,17 +1266,20 @@ plv8_CursorClose(const FunctionCallbackInfo<v8::Value> &args)
 	if (!cursor)
 		throw js_error("cannot find cursor");
 
+	SubTranBlock		subtran;
+
 	PG_TRY();
 	{
+		subtran.enter();
 		SPI_cursor_close(cursor);
 	}
 	PG_CATCH();
 	{
-		SPI_rollback();
-		SPI_finish();
+		subtran.exit(false);
 		throw pg_error();
 	}
 	PG_END_TRY();
+	subtran.exit(true);
 
 	args.GetReturnValue().Set(Int32::New(args.GetIsolate(), cursor ? 1 : 0));
 }
@@ -1297,22 +1433,34 @@ plv8_GetWindowObject(const FunctionCallbackInfo<v8::Value>& args)
 }
 
 /*
- * Short-cut routine for window function API
+ * Get the fcinfo embedded in a window object's internal field, see
+ * plv8_GetWindowObject().  It is only valid during the window function call
+ * the object was made for, but a script can hold on to the object longer.
  */
-static inline WindowObject
-plv8_MyWindowObject(const FunctionCallbackInfo<v8::Value>& args)
+static inline FunctionCallInfo
+plv8_MyWindowCall(const FunctionCallbackInfo<v8::Value>& args)
 {
 	Handle<v8::Object>	self = args.This();
 
 	plv8_CheckWindowObject(self);
 
-	/* fcinfo is embedded in the internal field.  See plv8_GetWindowObject() */
 	FunctionCallInfo fcinfo = static_cast<FunctionCallInfo>(
 			Handle<External>::Cast(self->GetInternalField(0))->Value());
 
 	if (fcinfo == NULL)
 		throw js_error("window function api called with wrong object");
+	if (!IsActiveWindowCall(fcinfo))
+		throw js_error("window object used outside of its window function call");
+	return fcinfo;
+}
 
+/*
+ * Short-cut routine for window function API
+ */
+static inline WindowObject
+plv8_MyWindowObject(const FunctionCallbackInfo<v8::Value>& args)
+{
+	FunctionCallInfo fcinfo = plv8_MyWindowCall(args);
 	WindowObject winobj = PG_WINDOW_OBJECT();
 
 	if (!winobj)
@@ -1328,15 +1476,7 @@ plv8_MyWindowObject(const FunctionCallbackInfo<v8::Value>& args)
 static inline plv8_type *
 plv8_MyArgType(const FunctionCallbackInfo<v8::Value>& args, int argno)
 {
-	Handle<v8::Object>	self = args.This();
-
-	plv8_CheckWindowObject(self);
-
-	FunctionCallInfo fcinfo = static_cast<FunctionCallInfo>(
-			Handle<External>::Cast(self->GetInternalField(0))->Value());
-
-	if (fcinfo == NULL)
-		throw js_error("window function api called with wrong object");
+	FunctionCallInfo fcinfo = plv8_MyWindowCall(args);
 
 	/* This is safe to call in C++ context (without PG_TRY). */
 	return get_plv8_type(fcinfo, argno);
@@ -1349,17 +1489,8 @@ plv8_MyArgType(const FunctionCallbackInfo<v8::Value>& args, int argno)
 static inline void
 plv8_CheckArgno(const FunctionCallbackInfo<v8::Value>& args, int argno)
 {
-	Handle<v8::Object>	self = args.This();
+	FunctionCallInfo fcinfo = plv8_MyWindowCall(args);
 
-	plv8_CheckWindowObject(self);
-
-	FunctionCallInfo fcinfo = static_cast<FunctionCallInfo>(
-			Handle<External>::Cast(self->GetInternalField(0))->Value());
-
-	if (fcinfo == NULL)
-	{
-		throw js_error("window function api called with wrong object");
-	}
 	if (argno < 0 || argno >= fcinfo->nargs)
 	{
 		throw js_error("argument number out of range");

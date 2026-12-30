@@ -131,6 +131,15 @@ static HTAB *plv8_proc_cache_hash = NULL;
 
 static plv8_exec_env		   *exec_env_head = NULL;
 
+/* See PushActiveWindowCall() */
+typedef struct active_window_call
+{
+	FunctionCallInfo	fcinfo;
+	SubTransactionId	subid;
+} active_window_call;
+
+static std::vector<active_window_call> active_window_calls;
+
 static void killPlv8Context(plv8_context *ctx);
 
 /*
@@ -140,6 +149,8 @@ static void killPlv8Context(plv8_context *ctx);
 static plv8_proc *plv8_get_proc(Oid fn_oid, FunctionCallInfo fcinfo,
 		bool validate, char ***argnames) throw();
 static void plv8_xact_cb(XactEvent event, void *arg);
+static void plv8_subxact_cb(SubXactEvent event, SubTransactionId mySubid,
+		SubTransactionId parentSubid, void *arg);
 
 /*
  * CamelCaseFunctions are C++ functions.
@@ -444,6 +455,7 @@ _PG_init(void)
 #undef MEMORY_LIMIT_VAR
 
 	RegisterXactCallback(plv8_xact_cb, NULL);
+	RegisterSubXactCallback(plv8_subxact_cb, NULL);
 
 	EmitWarningsOnPlaceholders("plv8");
 
@@ -489,6 +501,57 @@ plv8_xact_cb(XactEvent event, void *arg)
 		 */
 	}
 	exec_env_head = NULL;
+
+	/* A window function call cannot outlive the transaction it runs in. */
+	active_window_calls.clear();
+}
+
+/*
+ * Register a window function call for as long as it executes.  Returns the
+ * depth to hand to PopActiveWindowCall() when it ends.
+ *
+ * A PostgreSQL error can longjmp past the destructor that would pop the
+ * entry.  Whoever catches such an error has to abort a (sub)transaction, so
+ * remember which one the call started in and let the callbacks clean up.
+ */
+size_t
+PushActiveWindowCall(FunctionCallInfo fcinfo)
+{
+	size_t				depth = active_window_calls.size();
+	active_window_call	call = { fcinfo, GetCurrentSubTransactionId() };
+
+	active_window_calls.push_back(call);
+	return depth;
+}
+
+void
+PopActiveWindowCall(size_t depth)
+{
+	if (active_window_calls.size() > depth)
+		active_window_calls.resize(depth);
+}
+
+bool
+IsActiveWindowCall(FunctionCallInfo fcinfo)
+{
+	for (const auto &call : active_window_calls)
+	{
+		if (call.fcinfo == fcinfo)
+			return true;
+	}
+	return false;
+}
+
+static void
+plv8_subxact_cb(SubXactEvent event, SubTransactionId mySubid,
+				SubTransactionId parentSubid, void *arg)
+{
+	if (event != SUBXACT_EVENT_ABORT_SUB)
+		return;
+
+	while (!active_window_calls.empty() &&
+		   active_window_calls.back().subid >= mySubid)
+		active_window_calls.pop_back();
 }
 
 static inline plv8_exec_env *

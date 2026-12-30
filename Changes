@@ -72,6 +72,11 @@ Revision history for plv8
               made from infinity, which JS cannot represent
             - fix Dates in arrays and on the top level becoming {} in jsonb
             - return rows from MERGE ... RETURNING on postgres 17 and later
+            - fix upgrade scripts leaving plv8_reset() and plv8_info() on the
+              library of the old version, where they had no effect; add them
+              and plv8_int8array when upgrading from versions before 3.0
+            - upgrading no longer needs the library of the old version
+            - add missing upgrade scripts from 2.0.2, 2.1.1, 3.1.9 and 3.1.10
             - fix returning values from functions declared to return one of
               the plv8_*array domains
 

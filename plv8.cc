@@ -2086,9 +2086,15 @@ GetPlv8Context() {
 
 		/*
 		 * Run the start up procedure if configured.
+		 *
+		 * Always ask PostgreSQL for the setting, as plv8_start_proc doesn't
+		 * follow it when another version of plv8 has defined it.
 		 */
-		if (plv8_start_proc != NULL)
+		const char *start_proc = GetConfigOption("plv8.start_proc", true, false);
+		if (start_proc != NULL && *start_proc != '\0')
 		{
+			start_proc = pstrdup(start_proc);
+
 			Local<Function>		func;
 
 			CurrentContextScope	current_scope(my_context);
@@ -2109,7 +2115,7 @@ GetPlv8Context() {
 
 			PG_TRY();
 					{
-						Oid funcoid = DatumGetObjectId(DirectFunctionCall1(regprocin, CStringGetDatum(plv8_start_proc)));
+						Oid funcoid = DatumGetObjectId(DirectFunctionCall1(regprocin, CStringGetDatum(start_proc)));
 						MemSet(&flinfo, 0, sizeof(flinfo));
 						fake_fcinfo->flinfo = &flinfo;
 						flinfo.fn_oid = InvalidOid;
@@ -2120,12 +2126,12 @@ GetPlv8Context() {
 						Datum ret = has_function_privilege_id(fake_fcinfo);
 
 						if (ret == 0) {
-							elog(WARNING, "failed to find js function %s", plv8_start_proc);
+							elog(WARNING, "failed to find js function %s", start_proc);
 						} else {
 							if (DatumGetBool(ret)) {
 								func = find_js_function(funcoid);
 							} else {
-								elog(WARNING, "no permission to execute js function %s", plv8_start_proc);
+								elog(WARNING, "no permission to execute js function %s", start_proc);
 							}
 						}
 					}

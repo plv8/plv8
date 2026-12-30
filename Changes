@@ -77,6 +77,9 @@ Revision history for plv8
               and plv8_int8array when upgrading from versions before 3.0
             - upgrading no longer needs the library of the old version
             - add missing upgrade scripts from 2.0.2, 2.1.1, 3.1.9 and 3.1.10
+            - install the upgrade scripts when running only `make install`
+            - fix crashes and use of freed memory when a session that has used
+              one version of plv8 loads another, as it does when upgrading
             - fix returning values from functions declared to return one of
               the plv8_*array domains
 

@@ -75,6 +75,9 @@ Revision history for plv8
             - make plv8.start_proc settable only by superusers; a value chosen
               by a less-privileged role ran that role's code as the owner of
               the JavaScript context (CVE-TBD)
+            - fix a backend crash when a (superuser-set) plv8.start_proc throws
+              while the context is built for a function call or validation; the
+              error is now reported normally
             - fix upgrade scripts leaving plv8_reset() and plv8_info() on the
               library of the old version, where they had no effect; add them
               and plv8_int8array when upgrading from versions before 3.0

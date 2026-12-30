@@ -585,12 +585,17 @@ plv8_new_exec_env(plv8_context *context)
 Datum
 plv8_call_handler(PG_FUNCTION_ARGS)
 {
-	plv8_context   *context = GetPlv8Context();
 	Oid		fn_oid = fcinfo->flinfo->fn_oid;
 	bool	is_trigger = CALLED_AS_TRIGGER(fcinfo);
 
 	try
 	{
+		/*
+		 * Inside the try: creating the context runs plv8.start_proc, which
+		 * can throw a js_error.  Called before the try, that exception would
+		 * escape uncaught and abort the backend.
+		 */
+		plv8_context   *context = GetPlv8Context();
 		CurrentContextScope	context_scope(context);
 		Isolate::Scope	scope(context->isolate);
 		HandleScope	handle_scope(context->isolate);
@@ -1422,7 +1427,6 @@ CallTrigger(PG_FUNCTION_ARGS, plv8_exec_env *xenv)
 Datum
 plv8_call_validator(PG_FUNCTION_ARGS)
 {
-	plv8_context   *context = GetPlv8Context();
 	Oid				fn_oid = PG_GETARG_OID(0);
 	HeapTuple		tuple;
 	Form_pg_proc	proc;
@@ -1460,6 +1464,13 @@ plv8_call_validator(PG_FUNCTION_ARGS)
 
 	try
 	{
+		/*
+		 * Inside the try: creating the context runs plv8.start_proc, which
+		 * can throw a js_error.  Called before the try, that exception would
+		 * escape uncaught and abort the backend.
+		 */
+		plv8_context   *context = GetPlv8Context();
+
 		/*
 		 * These have to end before an error is rethrown below, or the
 		 * isolate would be considered in use from then on.

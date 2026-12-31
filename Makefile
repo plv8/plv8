@@ -1,5 +1,5 @@
 
-PLV8_VERSION = 3.2.5
+PLV8_VERSION = 3.2.6
 
 CP := cp
 PG_CONFIG = pg_config
@@ -12,7 +12,9 @@ SRCS = plv8.cc plv8_type.cc plv8_func.cc plv8_param.cc plv8_allocator.cc plv8_gu
 OBJS = $(SRCS:.cc=.o)
 MODULE_big = plv8-$(PLV8_VERSION)
 EXTENSION = plv8
-PLV8_DATA = plv8.control plv8--$(PLV8_VERSION).sql
+# Listed by name, as they may not have been generated yet
+PLV8_UPGRADES := $(shell ./generate_upgrade.sh $(PLV8_VERSION) --list)
+PLV8_DATA = plv8.control plv8--$(PLV8_VERSION).sql $(PLV8_UPGRADES)
 
 # Patches applied to the v8-cmake submodule when it is first checked out.
 # gcc14-stats-collector.patch: GCC 14 / libstdc++ 14 no longer provides
@@ -33,6 +35,8 @@ else
 	endif
 	ifeq ($(UNAME_S),Linux)
 		SHLIB_LINK += -lrt -std=c++17
+		# keep our symbols apart from those of other plv8 versions
+		SHLIB_LINK += -Wl,--version-script=plv8.map -Wl,-Bsymbolic
 		NUMPROC := $(shell grep -c ^processor /proc/cpuinfo)
 	endif
 endif
@@ -77,8 +81,10 @@ endif
 DATA = $(PLV8_DATA)
 DATA_built = plv8.sql
 REGRESS = init-extension plv8 plv8-errors scalar_args inline json startup_pre startup varparam json_conv \
-		  jsonb_conv window guc es6 arraybuffer composites currentresource startup_perms bytea find_function_perms \
-		  memory_limits reset show array_spread regression procedure security_definer
+		  jsonb_conv window guc es6 arraybuffer composites currentresource startup_perms startup_suser startup_throw bytea find_function_perms \
+		  memory_limits reset show array_spread regression procedure security_definer spi_reentry \
+		  wrapper_receiver fast_array_uaf value_lifetime signals \
+		  conversion_errors
 
 ifndef BIGINT_GRACEFUL
 	REGRESS += bigint
@@ -94,7 +100,9 @@ CCFLAGS += -Wall $(OPTFLAGS)
 generate_upgrades:
 	@mkdir -p upgrade
 	@./generate_upgrade.sh $(PLV8_VERSION)
-	$(eval PLV8_DATA +=  $(wildcard upgrade/*.sql))
+
+# The empty recipe keeps the %--$(PLV8_VERSION).sql rule from matching these
+$(PLV8_UPGRADES): generate_upgrades ;
 
 all: generate_upgrades
 
@@ -128,7 +136,7 @@ clean: subclean
 distclean: clean
 	@cd deps/v8-cmake/build && make clean
 
-.PHONY: subclean all clean installcheck
+.PHONY: subclean all clean installcheck generate_upgrades
 
 include $(PGXS)
 # PGXS links MODULE_big with $(CC); point it at the C++ compiler.

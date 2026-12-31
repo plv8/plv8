@@ -131,6 +131,15 @@ static HTAB *plv8_proc_cache_hash = NULL;
 
 static plv8_exec_env		   *exec_env_head = NULL;
 
+/* See PushActiveWindowCall() */
+typedef struct active_window_call
+{
+	FunctionCallInfo	fcinfo;
+	SubTransactionId	subid;
+} active_window_call;
+
+static std::vector<active_window_call> active_window_calls;
+
 static void killPlv8Context(plv8_context *ctx);
 
 /*
@@ -140,6 +149,8 @@ static void killPlv8Context(plv8_context *ctx);
 static plv8_proc *plv8_get_proc(Oid fn_oid, FunctionCallInfo fcinfo,
 		bool validate, char ***argnames) throw();
 static void plv8_xact_cb(XactEvent event, void *arg);
+static void plv8_subxact_cb(SubXactEvent event, SubTransactionId mySubid,
+		SubTransactionId parentSubid, void *arg);
 
 /*
  * CamelCaseFunctions are C++ functions.
@@ -347,7 +358,15 @@ _PG_init(void)
                                    NULL,
                                    &plv8_start_proc,
                                    NULL,
-                                   PGC_USERSET, 0,
+                                   /*
+                                    * Superusers only: the start proc runs as
+                                    * whoever creates the context, so a value a
+                                    * less-privileged role plants (ALTER
+                                    * DATABASE ... SET, or SET before calling a
+                                    * SECURITY DEFINER function) would run that
+                                    * role's code as the context's owner.
+                                    */
+                                   PGC_SUSET, 0,
                                    NULL,
                                    NULL,
                                    NULL);
@@ -444,6 +463,7 @@ _PG_init(void)
 #undef MEMORY_LIMIT_VAR
 
 	RegisterXactCallback(plv8_xact_cb, NULL);
+	RegisterSubXactCallback(plv8_subxact_cb, NULL);
 
 	EmitWarningsOnPlaceholders("plv8");
 
@@ -489,6 +509,57 @@ plv8_xact_cb(XactEvent event, void *arg)
 		 */
 	}
 	exec_env_head = NULL;
+
+	/* A window function call cannot outlive the transaction it runs in. */
+	active_window_calls.clear();
+}
+
+/*
+ * Register a window function call for as long as it executes.  Returns the
+ * depth to hand to PopActiveWindowCall() when it ends.
+ *
+ * A PostgreSQL error can longjmp past the destructor that would pop the
+ * entry.  Whoever catches such an error has to abort a (sub)transaction, so
+ * remember which one the call started in and let the callbacks clean up.
+ */
+size_t
+PushActiveWindowCall(FunctionCallInfo fcinfo)
+{
+	size_t				depth = active_window_calls.size();
+	active_window_call	call = { fcinfo, GetCurrentSubTransactionId() };
+
+	active_window_calls.push_back(call);
+	return depth;
+}
+
+void
+PopActiveWindowCall(size_t depth)
+{
+	if (active_window_calls.size() > depth)
+		active_window_calls.resize(depth);
+}
+
+bool
+IsActiveWindowCall(FunctionCallInfo fcinfo)
+{
+	for (const auto &call : active_window_calls)
+	{
+		if (call.fcinfo == fcinfo)
+			return true;
+	}
+	return false;
+}
+
+static void
+plv8_subxact_cb(SubXactEvent event, SubTransactionId mySubid,
+				SubTransactionId parentSubid, void *arg)
+{
+	if (event != SUBXACT_EVENT_ABORT_SUB)
+		return;
+
+	while (!active_window_calls.empty() &&
+		   active_window_calls.back().subid >= mySubid)
+		active_window_calls.pop_back();
 }
 
 static inline plv8_exec_env *
@@ -514,12 +585,17 @@ plv8_new_exec_env(plv8_context *context)
 Datum
 plv8_call_handler(PG_FUNCTION_ARGS)
 {
-	plv8_context   *context = GetPlv8Context();
 	Oid		fn_oid = fcinfo->flinfo->fn_oid;
 	bool	is_trigger = CALLED_AS_TRIGGER(fcinfo);
 
 	try
 	{
+		/*
+		 * Inside the try: creating the context runs plv8.start_proc, which
+		 * can throw a js_error.  Called before the try, that exception would
+		 * escape uncaught and abort the backend.
+		 */
+		plv8_context   *context = GetPlv8Context();
 		CurrentContextScope	context_scope(context);
 		Isolate::Scope	scope(context->isolate);
 		HandleScope	handle_scope(context->isolate);
@@ -619,6 +695,12 @@ plv8_reset(PG_FUNCTION_ARGS)
 		if (ContextVector[i]->user_id == user_id)
 		{
 			plv8_context * context = ContextVector[i];
+
+			/* An isolate cannot be disposed of while it is running. */
+			if (context->isolate->IsInUse())
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_IN_USE),
+						 errmsg("cannot reset plv8 while a plv8 function is running")));
 			ContextVector.erase(ContextVector.begin() + i);
 			killPlv8Context(context);
 			pfree(context);
@@ -666,7 +748,7 @@ plv8_info(PG_FUNCTION_ARGS)
 
 		char 			   *username = GetUserNameFromId(ContextVector[i]->user_id, false);
 
-		obj->Set(context, v8::String::NewFromUtf8Literal(isolate, "user"),
+		obj->CreateDataProperty(context, v8::String::NewFromUtf8Literal(isolate, "user"),
            v8::String::NewFromUtf8(isolate, username).ToLocalChecked()).Check();
 		GetMemoryInfo(obj);
 
@@ -761,12 +843,91 @@ void *term_handler = NULL;
 void *abt_handler = NULL;
 
 /*
+ * DoCall and CompileFunction each wrap a region of execution with
+ * plv8's signal handler, installing it on entry and putting back
+ * whatever was there before on exit. A plv8 call can itself trigger
+ * another one reentrantly (JS calling SQL that calls another plv8
+ * function, or a not-yet-compiled function's first call going through
+ * CompileFunction before DoCall runs it), and the two wrapped regions
+ * then nest. Only the outermost entry for a given signal may actually
+ * install plv8's handler and capture what was there before: an inner
+ * entry installing it again would capture plv8's own handler as "the
+ * handler to restore", and when the inner region's exit "restored" that,
+ * the signal would be left pointing at plv8's handler instead of the
+ * real original once the outer region's own exit tries to restore it.
+ * Likewise, only the outermost exit may actually restore it. Track that
+ * with a depth counter per signal: SIGINT and SIGTERM are installed
+ * from both DoCall and CompileFunction, so their counters are shared
+ * between the two; SIGABRT is only ever touched by DoCall, but still
+ * needs its own counter to handle a plv8 call made reentrantly from
+ * within another one.
+ */
+static int int_depth = 0;
+static int term_depth = 0;
+static int abt_depth = 0;
+
+#ifndef _MSC_VER
+/*
+ * PostgreSQL installs its own signal handlers with sigaction()'s
+ * SA_SIGINFO flag (see src/port/pqsignal.c), so the kernel calls them
+ * with three arguments: the signal number, a siginfo_t *, and a context
+ * pointer. signal() cannot express that flag -- it always installs, and
+ * returns, a plain one-argument handler -- so saving PostgreSQL's handler
+ * with signal() and restoring it with signal() silently drops
+ * SA_SIGINFO from it. The next time that signal is delivered, the
+ * kernel calls PostgreSQL's handler as a one-argument handler, leaving
+ * the siginfo_t/context arguments as whatever its own code or the
+ * calling convention happened to leave in those registers, and
+ * PostgreSQL's handler crashes dereferencing that bogus siginfo_t. Save
+ * and restore the whole sigaction instead, and call the saved handler
+ * with the number of arguments its own flags call for.
+ */
+static struct sigaction int_action, term_action, abt_action;
+
+static void signal_handler(int sig, siginfo_t *info, void *context);
+
+static void *
+install_handler(int sig, struct sigaction *old)
+{
+	struct sigaction act;
+
+	memset(&act, 0, sizeof(act));
+	sigemptyset(&act.sa_mask);
+	act.sa_flags = SA_RESTART | SA_SIGINFO;
+	act.sa_sigaction = signal_handler;
+	sigaction(sig, &act, old);
+
+	/* only used as a non-NULL marker that a handler was captured */
+	return (old->sa_flags & SA_SIGINFO) ? (void *) old->sa_sigaction : (void *) old->sa_handler;
+}
+
+static void
+call_old_handler(const struct sigaction *old, int sig, siginfo_t *info, void *context)
+{
+	if (old->sa_flags & SA_SIGINFO)
+	{
+		if (old->sa_sigaction != NULL)
+			old->sa_sigaction(sig, info, context);
+	}
+	else if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN)
+	{
+		old->sa_handler(sig);
+	}
+}
+#endif
+
+/*
  * signal handler
  *
  * This function kills the execution of the v8 process if a signal is called
  */
+#ifdef _MSC_VER
 void
 signal_handler (int sig) {
+#else
+static void
+signal_handler (int sig, siginfo_t *info, void *context) {
+#endif
 	elog(DEBUG1, "cancelling execution");
 	auto running_context = GetPlv8Context();
 	running_context->interrupted = true;
@@ -776,17 +937,29 @@ signal_handler (int sig) {
 	switch(sig) {
 		case SIGINT:
 			if (int_handler != NULL) {
+#ifdef _MSC_VER
 				((void (*)(int)) int_handler)(sig);
+#else
+				call_old_handler(&int_action, sig, info, context);
+#endif
 			}
 			break;
 		case SIGTERM:
 			if (term_handler != NULL) {
+#ifdef _MSC_VER
 				((void (*)(int)) term_handler)(sig);
+#else
+				call_old_handler(&term_action, sig, info, context);
+#endif
 			}
 			break;
 		case SIGABRT:
 			if (abt_handler != NULL) {
+#ifdef _MSC_VER
 				((void (*)(int)) abt_handler)(sig);
+#else
+				call_old_handler(&abt_action, sig, info, context);
+#endif
 			}
 			break;
 	}
@@ -814,16 +987,28 @@ DoCall(Local<Context> ctx, Handle<Function> fn, Handle<Object> receiver,
 		throw js_error("could not connect to SPI manager");
 
 	// set up the signal handlers
-	if (int_handler == NULL) {
+	if (int_depth++ == 0) {
+#ifdef _MSC_VER
 		int_handler = (void *) signal(SIGINT, signal_handler);
+#else
+		int_handler = install_handler(SIGINT, &int_action);
+#endif
 	}
 
-	if (term_handler == NULL) {
+	if (term_depth++ == 0) {
+#ifdef _MSC_VER
 		term_handler = (void *) signal(SIGTERM, signal_handler);
+#else
+		term_handler = install_handler(SIGTERM, &term_action);
+#endif
 	}
 
-	if (abt_handler == NULL) {
+	if (abt_depth++ == 0) {
+#ifdef _MSC_VER
 		abt_handler = (void *) signal(SIGABRT, signal_handler);
+#else
+		abt_handler = install_handler(SIGABRT, &abt_action);
+#endif
 	}
 
 #ifdef EXECUTION_TIMEOUT
@@ -860,9 +1045,21 @@ DoCall(Local<Context> ctx, Handle<Function> fn, Handle<Object> receiver,
 #endif
 
 	// reset signal handlers
-	signal(SIGINT, (void (*)(int)) int_handler);
-	signal(SIGTERM, (void (*)(int)) term_handler);
-	signal(SIGABRT, (void (*)(int)) abt_handler);
+#ifdef _MSC_VER
+	if (--int_depth == 0)
+		signal(SIGINT, (void (*)(int)) int_handler);
+	if (--term_depth == 0)
+		signal(SIGTERM, (void (*)(int)) term_handler);
+	if (--abt_depth == 0)
+		signal(SIGABRT, (void (*)(int)) abt_handler);
+#else
+	if (--int_depth == 0)
+		sigaction(SIGINT, &int_action, NULL);
+	if (--term_depth == 0)
+		sigaction(SIGTERM, &term_action, NULL);
+	if (--abt_depth == 0)
+		sigaction(SIGABRT, &abt_action, NULL);
+#endif
 
 	HandleUnhandledPromiseRejections();
 
@@ -1076,7 +1273,7 @@ CallSRFunction(PG_FUNCTION_ARGS, plv8_exec_env *xenv,
 		// return an array of records.
 		int	length = array->Length();
 		for (int i = 0; i < length; i++)
-			conv.ToDatum(array->Get(context, i).ToLocalChecked(), tupstore);
+			conv.ToDatum(GetProperty(array, i), tupstore);
 	}
 	else
 	{
@@ -1190,7 +1387,7 @@ CallTrigger(PG_FUNCTION_ARGS, plv8_exec_env *xenv)
 	// 9: TG_ARGV
 	Handle<Array> tgargs = Array::New(xenv->isolate, trig->tg_trigger->tgnargs);
 	for (int i = 0; i < trig->tg_trigger->tgnargs; i++)
-		tgargs->Set(context, i, ToString(trig->tg_trigger->tgargs[i])).Check();
+		SetProperty(tgargs, i, ToString(trig->tg_trigger->tgargs[i]));
 	args[9] = tgargs;
 
 	TryCatch			try_catch(xenv->isolate);
@@ -1230,14 +1427,11 @@ CallTrigger(PG_FUNCTION_ARGS, plv8_exec_env *xenv)
 Datum
 plv8_call_validator(PG_FUNCTION_ARGS)
 {
-	plv8_context   *context = GetPlv8Context();
 	Oid				fn_oid = PG_GETARG_OID(0);
 	HeapTuple		tuple;
 	Form_pg_proc	proc;
 	char			functyptype;
 	bool			is_trigger = false;
-	CurrentContextScope	context_scope(context);
-	Isolate::Scope  scope(context->isolate);
 
 	if (!CheckFunctionValidatorAccess(fcinfo->flinfo->fn_oid, fn_oid))
 		PG_RETURN_VOID();
@@ -1270,6 +1464,20 @@ plv8_call_validator(PG_FUNCTION_ARGS)
 
 	try
 	{
+		/*
+		 * Inside the try: creating the context runs plv8.start_proc, which
+		 * can throw a js_error.  Called before the try, that exception would
+		 * escape uncaught and abort the backend.
+		 */
+		plv8_context   *context = GetPlv8Context();
+
+		/*
+		 * These have to end before an error is rethrown below, or the
+		 * isolate would be considered in use from then on.
+		 */
+		CurrentContextScope	context_scope(context);
+		Isolate::Scope	scope(context->isolate);
+
 		/* Don't use validator's fcinfo */
 		plv8_proc	   *proc = Compile(fn_oid, NULL,
 									   true, is_trigger);
@@ -1597,12 +1805,20 @@ CompileFunction(
 	v8::ScriptOrigin origin(isolate, name);
 
 	// set up the signal handlers
-	if (int_handler == NULL) {
+	if (int_depth++ == 0) {
+#ifdef _MSC_VER
 		int_handler = (void *) signal(SIGINT, signal_handler);
+#else
+		int_handler = install_handler(SIGINT, &int_action);
+#endif
 	}
 
-	if (term_handler == NULL) {
+	if (term_depth++ == 0) {
+#ifdef _MSC_VER
 		term_handler = (void *) signal(SIGTERM, signal_handler);
+#else
+		term_handler = install_handler(SIGTERM, &term_action);
+#endif
 	}
 
 #ifdef EXECUTION_TIMEOUT
@@ -1645,8 +1861,17 @@ CompileFunction(
 	}
 #endif
 #endif
-	signal(SIGINT, (void (*)(int)) int_handler);
-	signal(SIGTERM, (void (*)(int)) term_handler);
+#ifdef _MSC_VER
+	if (--int_depth == 0)
+		signal(SIGINT, (void (*)(int)) int_handler);
+	if (--term_depth == 0)
+		signal(SIGTERM, (void (*)(int)) term_handler);
+#else
+	if (--int_depth == 0)
+		sigaction(SIGINT, &int_action, NULL);
+	if (--term_depth == 0)
+		sigaction(SIGTERM, &term_action, NULL);
+#endif
 
 	HandleUnhandledPromiseRejections();
 
@@ -1822,7 +2047,12 @@ GetPlv8Context() {
 		Local<ObjectTemplate>	global = Local<ObjectTemplate>::New(isolate, GetGlobalObjectTemplate(isolate));
 
 		new(&my_context->context) Persistent<Context>();
-		my_context->context.Reset(isolate, Context::New(isolate, NULL, global));
+		Local<Context>			js_context = Context::New(isolate, NULL, global);
+		my_context->context.Reset(isolate, js_context);
+		new(&my_context->plv8_object) Persistent<Object>();
+		my_context->plv8_object.Reset(isolate, Local<Object>::Cast(
+				js_context->Global()->Get(js_context, v8::String::NewFromUtf8Literal(isolate,
+						"plv8", NewStringType::kInternalized)).ToLocalChecked()));
 		my_context->user_id = user_id;
 		my_context->id = next_context_id++;
 
@@ -1875,9 +2105,15 @@ GetPlv8Context() {
 
 		/*
 		 * Run the start up procedure if configured.
+		 *
+		 * Always ask PostgreSQL for the setting, as plv8_start_proc doesn't
+		 * follow it when another version of plv8 has defined it.
 		 */
-		if (plv8_start_proc != NULL)
+		const char *start_proc = GetConfigOption("plv8.start_proc", true, false);
+		if (start_proc != NULL && *start_proc != '\0')
 		{
+			start_proc = pstrdup(start_proc);
+
 			Local<Function>		func;
 
 			CurrentContextScope	current_scope(my_context);
@@ -1898,7 +2134,7 @@ GetPlv8Context() {
 
 			PG_TRY();
 					{
-						Oid funcoid = DatumGetObjectId(DirectFunctionCall1(regprocin, CStringGetDatum(plv8_start_proc)));
+						Oid funcoid = DatumGetObjectId(DirectFunctionCall1(regprocin, CStringGetDatum(start_proc)));
 						MemSet(&flinfo, 0, sizeof(flinfo));
 						fake_fcinfo->flinfo = &flinfo;
 						flinfo.fn_oid = InvalidOid;
@@ -1909,12 +2145,12 @@ GetPlv8Context() {
 						Datum ret = has_function_privilege_id(fake_fcinfo);
 
 						if (ret == 0) {
-							elog(WARNING, "failed to find js function %s", plv8_start_proc);
+							elog(WARNING, "failed to find js function %s", start_proc);
 						} else {
 							if (DatumGetBool(ret)) {
 								func = find_js_function(funcoid);
 							} else {
-								elog(WARNING, "no permission to execute js function %s", plv8_start_proc);
+								elog(WARNING, "no permission to execute js function %s", start_proc);
 							}
 						}
 					}
@@ -2085,6 +2321,7 @@ Converter::ToValue(HeapTuple tuple)
 	Isolate		   *isolate = Isolate::GetCurrent();
     Local<Context>  context = isolate->GetCurrentContext();
 	Local<Object>	obj = Object::New(isolate);
+	TryCatch		try_catch(isolate);
 
 	for (int c = 0; c < m_tupdesc->natts; c++)
 	{
@@ -2096,7 +2333,18 @@ Converter::ToValue(HeapTuple tuple)
 
 		datum = heap_getattr(tuple, c + 1, m_tupdesc, &isnull);
 
-		obj->Set(context, m_colnames[c], ::ToValue(datum, isnull, &m_coltypes[c])).Check();
+		/*
+		 * obj is a fresh plain object, but assigning a property still
+		 * walks its prototype chain, so an inherited setter can run
+		 * arbitrary JS here -- including code that throws.  When it
+		 * does, Set() returns Nothing rather than Just(true); calling
+		 * .Check() (== FromJust()) on that aborts the whole backend via
+		 * V8's fatal-error handler instead of raising a catchable
+		 * error, so check it explicitly and turn it into a normal
+		 * plv8 exception.
+		 */
+		if (obj->Set(context, m_colnames[c], ::ToValue(datum, isnull, &m_coltypes[c])).IsNothing())
+			throw js_error(try_catch);
 	}
 
 	return obj;
@@ -2129,7 +2377,10 @@ Converter::ToDatum(Handle<v8::Value> value, Tuplestorestate *tupstore)
 
 	if (!m_is_scalar)
 	{
-		Handle<Array> names = obj->GetPropertyNames(isolate->GetCurrentContext()).ToLocalChecked();
+		Handle<Array> names;
+
+		if (!obj->GetPropertyNames(context).ToLocal(&names))
+			throw js_error(try_catch);
 
 		for (int c = 0; c < m_tupdesc->natts; c++)
 		{
@@ -2138,9 +2389,9 @@ Converter::ToDatum(Handle<v8::Value> value, Tuplestorestate *tupstore)
 
 			bool found = false;
 			CString  colname(m_colnames[c]);
-			for (int d = 0; d < m_tupdesc->natts; d++)
+			for (int d = 0; d < m_tupdesc->natts && d < (int) names->Length(); d++)
 			{
-				CString fname(names->Get(context, d).ToLocalChecked());
+				CString fname(GetProperty(names, d));
 				if (strcmp(colname, fname) == 0)
 				{
 					found = true;
@@ -2161,7 +2412,7 @@ Converter::ToDatum(Handle<v8::Value> value, Tuplestorestate *tupstore)
 			continue;
 		}
 
-		Handle<v8::Value> attr = m_is_scalar ? value : obj->Get(context, m_colnames[c]).ToLocalChecked();
+		Handle<v8::Value> attr = m_is_scalar ? value : GetProperty(obj, m_colnames[c]);
 		if (attr.IsEmpty() || attr->IsUndefined() || attr->IsNull())
 			nulls[c] = true;
 		else

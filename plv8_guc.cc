@@ -11,6 +11,7 @@
 extern "C" {
 #include "utils/guc.h"
 #include "utils/guc_tables.h"
+#include "utils/memutils.h"
 }
 
 /*
@@ -29,15 +30,23 @@ static const char *const map_old_guc_names[] = {
 static int plv8_guc_name_compare(const char *, const char *);
 static int plv8_guc_var_compare(const void *, const void *);
 
+/*
+ * These get the value of an option that was defined by another version of
+ * plv8, loaded earlier in the same session.  The layout of config_string and
+ * config_int depends on the PostgreSQL version, so leave that to PostgreSQL.
+ *
+ * The string is a copy that is never freed: the original goes away when the
+ * option is changed.  An option that isn't set is NULL, as it is for our own.
+ */
 char *
 plv8_string_option(struct config_generic *record) {
 	if (record->vartype != PGC_STRING)
 		elog(ERROR, "'%s' is not a string", record->name);
 
-	auto *conf = (struct config_string *) record;
-	if (*conf->variable && **conf->variable)
-		return *conf->variable;
-	return pstrdup("");
+	const char *value = GetConfigOption(record->name, false, false);
+	if (value == NULL || *value == '\0')
+		return NULL;
+	return MemoryContextStrdup(TopMemoryContext, value);
 }
 
 int
@@ -45,8 +54,7 @@ plv8_int_option(struct config_generic *record) {
 	if (record->vartype != PGC_INT)
 		elog(ERROR, "'%s' is not an int", record->name);
 
-	auto *conf = (struct config_int *) record;
-	return *conf->variable;
+	return atoi(GetConfigOption(record->name, false, false));
 }
 
 /*

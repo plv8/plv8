@@ -122,6 +122,7 @@ typedef struct plv8_context
 	v8::Persistent<v8::ObjectTemplate>  plan_template;
 	v8::Persistent<v8::ObjectTemplate>  cursor_template;
 	v8::Persistent<v8::ObjectTemplate>  window_template;
+	v8::Persistent<v8::Object>			plv8_object;	/* the original "plv8" global */
 	v8::Local<v8::Context> localContext() { return v8::Local<v8::Context>::New(isolate, context) ; }
 	bool 						is_dead;
 	bool						interrupted;
@@ -130,6 +131,8 @@ typedef struct plv8_context
 	std::vector<std::tuple<v8::Global<v8::Promise>, v8::Global<v8::Message>, v8::Global<v8::Value>>> unhandled_promises;
 	bool 						ignore_unhandled_promises;
 } plv8_context;
+
+extern plv8_context* current_context;
 
 /*
  * A multibyte string in the database encoding. It works more effective
@@ -196,6 +199,16 @@ public:
 };
 
 /*
+ * Window function calls that are currently executing.  A window object only
+ * holds a raw FunctionCallInfo, and a script can keep the object (in a
+ * global, say) long after that call has ended, so its methods must check
+ * that the call is still active before touching the pointer.
+ */
+extern size_t PushActiveWindowCall(FunctionCallInfo fcinfo);
+extern void PopActiveWindowCall(size_t depth);
+extern bool IsActiveWindowCall(FunctionCallInfo fcinfo);
+
+/*
  * Check if this is a window function call.  If so, we store fcinfo
  * in plv8 object for API to use it.  It would be possible to do it
  * in the normal function cases, but currently nobody is using it
@@ -208,6 +221,7 @@ private:
 	WindowObject			m_winobj;
 	v8::Handle<v8::Object>	m_plv8obj;
 	v8::Handle<v8::Value>	m_prev_fcinfo;
+	size_t					m_depth = 0;
 
 public:
 	WindowFunctionSupport(v8::Handle<v8::Context> context,
@@ -216,17 +230,14 @@ public:
 		m_winobj = PG_WINDOW_OBJECT();
 		if (WindowObjectIsValid(m_winobj))
 		{
-			m_plv8obj = v8::Handle<v8::Object>::Cast(
-					context->Global()->Get(context, v8::String::NewFromUtf8Literal(
-						context->GetIsolate(),
-						"plv8",
-						v8::NewStringType::kInternalized)).ToLocalChecked());
-			if (m_plv8obj.IsEmpty())
-				throw js_error("plv8 object not found");
+			/* not looked up by name, as scripts can replace the global */
+			m_plv8obj = v8::Local<v8::Object>::New(context->GetIsolate(),
+												   current_context->plv8_object);
 			/* Stash the current item, just in case of nested call */
 			m_prev_fcinfo = m_plv8obj->GetInternalField(PLV8_INTNL_FCINFO);
 			m_plv8obj->SetInternalField(PLV8_INTNL_FCINFO,
 					v8::External::New(context->GetIsolate(), fcinfo));
+			m_depth = PushActiveWindowCall(fcinfo);
 		}
 	}
 	bool IsWindowCall() { return WindowObjectIsValid(m_winobj); }
@@ -236,6 +247,7 @@ public:
 		/* Restore the previous fcinfo if we saved. */
 		if (WindowObjectIsValid(m_winobj))
 		{
+			PopActiveWindowCall(m_depth);
 			m_plv8obj->SetInternalField(PLV8_INTNL_FCINFO, m_prev_fcinfo);
 		}
 	}
@@ -256,13 +268,9 @@ public:
 	SRFSupport(v8::Handle<v8::Context> context,
 			   Converter *conv, Tuplestorestate *tupstore)
 	{
-	    v8::Local<v8::Value> m_val;
-	    if (!context->Global()->Get(context, v8::String::NewFromUtf8Literal(
-                context->GetIsolate(),
-                "plv8",
-                v8::NewStringType::kInternalized)).ToLocal(&m_val))
-            throw js_error("plv8 object not found");
-	    m_plv8obj = v8::Handle<v8::Object>::Cast(m_val);
+		/* not looked up by name, as scripts can replace the global */
+		m_plv8obj = v8::Local<v8::Object>::New(context->GetIsolate(),
+											   current_context->plv8_object);
 		m_prev_conv = m_plv8obj->GetInternalField(PLV8_INTNL_CONV);
 		m_prev_tupstore = m_plv8obj->GetInternalField(PLV8_INTNL_TUPSTORE);
 		m_plv8obj->SetInternalField(PLV8_INTNL_CONV,
@@ -277,8 +285,6 @@ public:
 		m_plv8obj->SetInternalField(PLV8_INTNL_TUPSTORE, m_prev_tupstore);
 	}
 };
-
-extern plv8_context* current_context;
 
 /*
  * Points current_context at the context that is about to execute JavaScript
@@ -315,6 +321,20 @@ extern v8::Local<v8::Value> ToValue(Datum datum, bool isnull, plv8_type *type);
 extern v8::Local<v8::String> ToString(Datum value, plv8_type *type);
 extern v8::Local<v8::String> ToString(const char *str, int len = -1, int encoding = GetDatabaseEncoding());
 extern char *ToCString(const v8::String::Utf8Value &value);
+
+/*
+ * These can run arbitrary JS (accessors, proxies, toString(), valueOf()), which
+ * may throw.  That is passed on as a js_error, where V8's own ToLocalChecked()
+ * and ToChecked() would abort the whole backend.  Inside PG_TRY, a js_error
+ * has to be caught and rethrown as a PostgreSQL error.
+ */
+extern v8::Local<v8::Value> GetProperty(v8::Local<v8::Object> object, v8::Local<v8::Value> key);
+extern v8::Local<v8::Value> GetProperty(v8::Local<v8::Object> object, uint32_t index);
+extern void SetProperty(v8::Local<v8::Object> object, v8::Local<v8::Value> key, v8::Local<v8::Value> value);
+extern void SetProperty(v8::Local<v8::Object> object, uint32_t index, v8::Local<v8::Value> value);
+extern v8::Local<v8::String> ToJSString(v8::Local<v8::Value> value);
+extern int32 ToInt32(v8::Local<v8::Value> value);
+extern int64 ToInteger(v8::Local<v8::Value> value);
 extern char *ToCStringCopy(const v8::String::Utf8Value &value);
 
 // plv8_func.cc

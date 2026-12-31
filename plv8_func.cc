@@ -16,6 +16,7 @@ extern "C" {
 #include "parser/parse_type.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "nodes/memnodes.h"
 } // extern "C"
 
@@ -119,7 +120,6 @@ static Handle<v8::Value>
 SPIResultToValue(int status)
 {
 	Isolate* isolate = Isolate::GetCurrent();
-	Local<Context>		context = isolate->GetCurrentContext();
 	Local<v8::Value>	result;
 
 	if (status < 0) {
@@ -142,15 +142,37 @@ SPIResultToValue(int status)
 	case SPI_OK_INSERT_RETURNING:
 	case SPI_OK_DELETE_RETURNING:
 	case SPI_OK_UPDATE_RETURNING:
+#if PG_VERSION_NUM >= 170000
+	case SPI_OK_MERGE_RETURNING:
+#endif
 	{
+		/*
+		 * Snapshot the row count, tuple descriptor and tuple table up
+		 * front.  Converter::ToValue() assigns JS object properties,
+		 * which can invoke an inherited setter (or other callback) that
+		 * re-enters SPI, e.g. a nested plv8.execute().  That reentrant
+		 * call overwrites the process-global SPI_tuptable/SPI_processed,
+		 * so every row for the rest of this loop must be read through
+		 * our own saved SPITupleTable *, never through the globals
+		 * again -- otherwise a later row can be read with this query's
+		 * tupdesc but the nested query's (differently typed) HeapTuple.
+		 */
 		int				nrows = SPI_processed;
-		Converter		conv(SPI_tuptable->tupdesc);
+		SPITupleTable  *tuptable = SPI_tuptable;
+		Converter		conv(tuptable->tupdesc);
 		Local<Array>	rows = Array::New(isolate, nrows);
 
 		for (int r = 0; r < nrows; r++)
-			rows->Set(context, r, conv.ToValue(SPI_tuptable->vals[r])).Check();
+			SetProperty(rows, r, conv.ToValue(tuptable->vals[r]));
 
 		result = rows;
+
+		/*
+		 * Free the table we actually used, not whatever SPI_tuptable
+		 * happens to point to now -- a reentrant call above may have
+		 * replaced it.  Callers must not free it again.
+		 */
+		SPI_freetuptable(tuptable);
 		break;
 	}
 	default:
@@ -195,7 +217,7 @@ JSONObject::JSONObject()
 	Isolate* isolate = v8::Isolate::GetCurrent();
 	Handle<Context> context = isolate->GetCurrentContext();
 	Handle<Object> global = context->Global();
-	MaybeLocal<v8::Object> maybeJson = global->Get(context, v8::String::NewFromUtf8(isolate, "JSON").ToLocalChecked()).ToLocalChecked()->ToObject(isolate->GetCurrentContext());
+	MaybeLocal<v8::Object> maybeJson = GetProperty(global, v8::String::NewFromUtf8(isolate, "JSON").ToLocalChecked())->ToObject(isolate->GetCurrentContext());
 	if (maybeJson.IsEmpty())
 		throw js_error("JSON not found");
 	m_json = maybeJson.ToLocalChecked();
@@ -210,7 +232,7 @@ JSONObject::Parse(Handle<v8::Value> str)
 	Isolate* isolate = v8::Isolate::GetCurrent();
 	Handle<Context> context = isolate->GetCurrentContext();
 	Handle<Function> parse_func =
-		Handle<Function>::Cast(m_json->Get(context, v8::String::NewFromUtf8(isolate, "parse").ToLocalChecked()).ToLocalChecked());
+		Handle<Function>::Cast(GetProperty(m_json, v8::String::NewFromUtf8(isolate, "parse").ToLocalChecked()));
 
 	if (parse_func.IsEmpty())
 		throw js_error("JSON.parse() not found");
@@ -229,9 +251,8 @@ Handle<v8::Value>
 JSONObject::Stringify(Handle<v8::Value> val)
 {
 	Isolate* isolate = v8::Isolate::GetCurrent();
-	Handle<Context> context = isolate->GetCurrentContext();
 	Handle<Function> stringify_func =
-		Handle<Function>::Cast(m_json->Get(context, v8::String::NewFromUtf8(isolate, "stringify").ToLocalChecked()).ToLocalChecked());
+		Handle<Function>::Cast(GetProperty(m_json, v8::String::NewFromUtf8(isolate, "stringify").ToLocalChecked()));
 
 	if (stringify_func.IsEmpty())
 		throw js_error("JSON.stringify() not found");
@@ -370,17 +391,17 @@ plv8_FunctionInvoker(const FunctionCallbackInfo<v8::Value> &args) throw()
 		FreeErrorData(edata);
 
 		Handle<v8::Object> err = Exception::Error(message)->ToObject(isolate->GetCurrentContext()).ToLocalChecked();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "sqlerrcode").ToLocalChecked(), sqlerrcode).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "schema_name").ToLocalChecked(), schema_name).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "table_name").ToLocalChecked(), table_name).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "column_name").ToLocalChecked(), column_name).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "datatype_name").ToLocalChecked(), datatype_name).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "constraint_name").ToLocalChecked(), constraint_name).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "detail").ToLocalChecked(), detail).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "hint").ToLocalChecked(), hint).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "context").ToLocalChecked(), sql_context).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "internalquery").ToLocalChecked(), internalquery).Check();
-		err->Set(context, v8::String::NewFromUtf8(isolate, "code").ToLocalChecked(), code).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "sqlerrcode").ToLocalChecked(), sqlerrcode).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "schema_name").ToLocalChecked(), schema_name).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "table_name").ToLocalChecked(), table_name).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "column_name").ToLocalChecked(), column_name).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "datatype_name").ToLocalChecked(), datatype_name).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "constraint_name").ToLocalChecked(), constraint_name).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "detail").ToLocalChecked(), detail).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "hint").ToLocalChecked(), hint).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "context").ToLocalChecked(), sql_context).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "internalquery").ToLocalChecked(), internalquery).Check();
+		err->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "code").ToLocalChecked(), code).Check();
 
 		args.GetReturnValue().Set(isolate->ThrowException(err));
 	}
@@ -400,7 +421,7 @@ plv8_Elog(const FunctionCallbackInfo<v8::Value>& args)
 		return;
 	}
 
-	int	elevel = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+	int	elevel = ToInt32(args[0]);
 	switch (elevel)
 	{
 	case DEBUG5:
@@ -492,6 +513,21 @@ value_get_datum(Handle<v8::Value> value, Oid typid, char *isnull)
 	}
 }
 
+/*
+ * Get a query parameter.  Like value_get_datum(), this raises errors as
+ * PostgreSQL errors, as it is called inside PG_TRY.
+ */
+static Local<v8::Value>
+get_param(Handle<Array> params, int i)
+{
+	try
+	{
+		return GetProperty(params, i);
+	}
+	catch (js_error& e){ e.rethrow(); }
+	catch (pg_error& e){ e.rethrow(); }
+}
+
 static int
 plv8_execute_params(const char *sql, Handle<Array> params)
 {
@@ -501,8 +537,6 @@ plv8_execute_params(const char *sql, Handle<Array> params)
 	int				nparam = params->Length();
 	Datum		   *values = (Datum *) palloc(sizeof(Datum) * nparam);
 	char		   *nulls = (char *) palloc(sizeof(char) * nparam);
-	Isolate *isolate = Isolate::GetCurrent();
-	Handle<Context> context = isolate->GetCurrentContext();
 
 /*
  * Since 9.0, SPI may have the parser deduce the parameter types.  In prior
@@ -520,7 +554,7 @@ plv8_execute_params(const char *sql, Handle<Array> params)
 				parstate.numParams, nparam);
 	for (int i = 0; i < nparam; i++)
 	{
-		Handle<v8::Value>	param = params->Get(context, i).ToLocalChecked();
+		Handle<v8::Value>	param = get_param(params, i);
 		values[i] = value_get_datum(param,
 								  parstate.paramTypes[i], &nulls[i]);
 	}
@@ -535,12 +569,10 @@ plv8_execute_params(const char *sql, Handle<Array> params)
 static Handle<Array>
 convertArgsToArray(const FunctionCallbackInfo<v8::Value> &args, int start, int downshift)
 {
-	Isolate *isolate = Isolate::GetCurrent();
-	Handle<Context> context = isolate->GetCurrentContext();
 	Local<Array> result = Array::New(args.GetIsolate(), args.Length() - start);
 	for (int i = start; i < args.Length(); i++)
 	{
-		result->Set(context, i - downshift, args[i]).Check();
+		SetProperty(result, i - downshift, args[i]);
 	}
 	return result;
 }
@@ -599,7 +631,6 @@ static void
 plv8_Prepare(const FunctionCallbackInfo<v8::Value> &args)
 {
 	Isolate *		isolate = args.GetIsolate();
-	Handle<Context> context = isolate->GetCurrentContext();
 	SPIPlanPtr		initial = NULL, saved;
 	CString			sql(args[0]);
 	Handle<Array>	array;
@@ -619,23 +650,46 @@ plv8_Prepare(const FunctionCallbackInfo<v8::Value> &args)
 
 	for (int i = 0; i < arraylen; i++)
 	{
-		CString			typestr(array->Get(context, i).ToLocalChecked());
+		CString			typestr(ToJSString(GetProperty(array, i)));
 		int32			typemod;
 
+		/*
+		 * An error here (e.g. an unknown type) must not longjmp through the
+		 * V8 frames above us: that skips destructors and leaves the isolate
+		 * with a corrupt stack, which crashes it later on.
+		 */
+		PG_TRY();
+		{
 #if PG_VERSION_NUM >= 160000
-		parseTypeString(typestr, &types[i], &typemod, NULL);
+			parseTypeString(typestr, &types[i], &typemod, NULL);
 #else
-		parseTypeString(typestr, &types[i], &typemod, false);
+			parseTypeString(typestr, &types[i], &typemod, false);
 #endif
+		}
+		PG_CATCH();
+		{
+			throw pg_error();
+		}
+		PG_END_TRY();
 	}
 
 	PG_TRY();
 	{
 		if (args.Length() == 1)
 		{
-			parstate =
-				(plv8_param_state *) palloc0(sizeof(plv8_param_state));
-			parstate->memcontext = CurrentMemoryContext;
+			/*
+			 * The saved plan keeps pointing at parstate (it is needed again
+			 * to re-analyze the query) and so does the JS plan object, both
+			 * of which can outlive this call.  Give it a context of its own,
+			 * which is made permanent below once nothing can fail anymore.
+			 */
+			MemoryContext	parcxt = AllocSetContextCreate(CurrentMemoryContext,
+														   "PLv8 plan parameters",
+														   ALLOCSET_SMALL_SIZES);
+
+			parstate = (plv8_param_state *)
+				MemoryContextAllocZero(parcxt, sizeof(plv8_param_state));
+			parstate->memcontext = parcxt;
 			initial = SPI_prepare_params(sql, plv8_variable_param_setup,
 										 parstate, 0);
 		}
@@ -643,6 +697,8 @@ plv8_Prepare(const FunctionCallbackInfo<v8::Value> &args)
 		initial = SPI_prepare(sql, arraylen, types);
 		saved = SPI_saveplan(initial);
 		SPI_freeplan(initial);
+		if (parstate)
+			MemoryContextSetParent(parstate->memcontext, TopMemoryContext);
 	}
 	PG_CATCH();
 	{
@@ -685,13 +741,143 @@ plv8_CheckCursorObject(Handle<v8::Object> self)
 }
 
 /*
+ * A window object's methods have the exact same hazard: they are called
+ * as winobj.method(), but nothing stops winobj.method.call(plan, ...) or
+ * .call(cursor, ...).  A window object has one External internal field
+ * (the current call's FunctionCallInfo), which is structurally the same
+ * shape as internal field 0 of a plan -- also one External, just wrapping
+ * an SPIPlanPtr instead.  Without this check, plv8_MyWindowObject() casts
+ * that SPIPlanPtr to FunctionCallInfo and PG_WINDOW_OBJECT() -- a bare
+ * field-offset cast with no type tag check -- hands back whatever bytes
+ * happen to sit at that offset in the real object as a "WindowObject".
+ * Every other window API function then dereferences that fabricated
+ * WindowObject with no further validation (the Asserts that would
+ * normally catch it are compiled out in production builds), which is a
+ * reliable crash at best and a type-confused write through an
+ * attacker-influenced pointer at worst.
+ */
+static inline void
+plv8_CheckWindowObject(Handle<v8::Object> self)
+{
+	if (self->InternalFieldCount() != 1 ||
+		!self->GetInternalField(0)->IsExternal()) {
+		throw js_error("window function api called with wrong object");
+	}
+}
+
+/*
+ * Likewise, plv8.return_next() and plv8.get_window_object() are called
+ * as plv8.<method>(), but are reachable as <method>.call(plan, ...) or
+ * .call(cursor, ...) too.  Both read specific internal field indices
+ * (PLV8_INTNL_CONV/TUPSTORE/FCINFO) that only exist on the real plv8
+ * object, which is the only wrapper with PLV8_INTNL_MAX internal fields;
+ * a plan or cursor has fewer, so reading those indices on one is an
+ * out-of-bounds internal field access.
+ */
+static inline void
+plv8_CheckPlv8Object(Handle<v8::Object> self)
+{
+	if (self->InternalFieldCount() != PLV8_INTNL_MAX) {
+		throw js_error("called with wrong object");
+	}
+}
+
+/*
+ * Free a saved plan along with its parameter state.
+ */
+static int
+plv8_release_plan(SPIPlanPtr plan, plv8_param_state *parstate)
+{
+	int			status = 0;
+
+	if (plan)
+		status = SPI_freeplan(plan);
+	if (parstate)
+		MemoryContextDelete(parstate->memcontext);
+	return status;
+}
+
+/*
+ * Marks a plan as being used for the lifetime of the object.  Using a plan
+ * can run arbitrary JS, by converting its parameters or through the query
+ * itself, and that JS can call plan.free() on the very same plan.  In that
+ * case the plan is only released when its outermost use ends.
+ *
+ * PostgreSQL errors must not be allowed to longjmp out of such a scope.
+ */
+class PlanUseScope
+{
+private:
+	SPIPlanPtr			m_plan;
+	plv8_param_state   *m_parstate;
+	bool				m_free;
+	PlanUseScope	   *m_prev;
+	static PlanUseScope *s_head;
+
+	PlanUseScope(const PlanUseScope&);
+	PlanUseScope& operator = (const PlanUseScope&);
+
+public:
+	PlanUseScope(SPIPlanPtr plan, plv8_param_state *parstate)
+		: m_plan(plan), m_parstate(parstate), m_free(false), m_prev(s_head)
+	{
+		s_head = this;
+	}
+	~PlanUseScope()
+	{
+		s_head = m_prev;
+		if (m_free)
+			plv8_release_plan(m_plan, m_parstate);
+	}
+
+	/* Returns false if the plan isn't in use, so can be freed right away. */
+	static bool DeferFree(SPIPlanPtr plan)
+	{
+		PlanUseScope   *outermost = NULL;
+
+		if (plan == NULL)
+			return false;
+		for (PlanUseScope *use = s_head; use != NULL; use = use->m_prev)
+		{
+			if (use->m_plan == plan)
+				outermost = use;
+		}
+		if (outermost)
+			outermost->m_free = true;
+		return outermost != NULL;
+	}
+};
+
+PlanUseScope *PlanUseScope::s_head = NULL;
+
+/*
+ * Convert the arguments of plan.execute() or plan.cursor() to the types the
+ * plan expects.  Raises PostgreSQL errors, so call it inside PG_TRY.
+ */
+static void
+plv8_convert_plan_params(Handle<Array> params, SPIPlanPtr plan,
+						 plv8_param_state *parstate, Datum *values, char *nulls)
+{
+	int			nparam = params.IsEmpty() ? 0 :
+		(parstate ? parstate->numParams : SPI_getargcount(plan));
+
+	for (int i = 0; i < nparam; i++)
+	{
+		Handle<v8::Value>	param = get_param(params, i);
+		Oid					typid = parstate ? parstate->paramTypes[i] :
+											   SPI_getargtypeid(plan, i);
+
+		values[i] = value_get_datum(param, typid, &nulls[i]);
+	}
+}
+
+/*
  * plan.cursor(args, ...)
  */
 static void
 plv8_PlanCursor(const FunctionCallbackInfo<v8::Value> &args)
 {
 	Isolate *			isolate = args.GetIsolate();
-	Handle<Context> context = isolate->GetCurrentContext();
 	Handle<v8::Object>	self = args.This();
 	SPIPlanPtr			plan;
 	Datum			   *values = NULL;
@@ -752,17 +938,30 @@ plv8_PlanCursor(const FunctionCallbackInfo<v8::Value> &args)
 		nulls = (char *) palloc(sizeof(char) * nparam);
 	}
 
-	for (int i = 0; i < nparam; i++)
+	/* Converting the parameters runs JS, which may free the plan. */
+	PlanUseScope		plan_use(plan, parstate);
+
+	/*
+	 * Convert in a subtransaction, so that a conversion error can be caught
+	 * here and turned into a JS exception.  Left alone, it would longjmp past
+	 * plan_use's destructor and the V8 frames above us.
+	 */
+	if (nparam > 0)
 	{
-		Handle<v8::Value>	param = params->Get(context, i).ToLocalChecked();
-		Oid					typid;
+		SubTranBlock		subtran;
 
-		if (parstate)
-			typid = parstate->paramTypes[i];
-		else
-			typid = SPI_getargtypeid(plan, i);
-
-		values[i] = value_get_datum(param, typid, &nulls[i]);
+		PG_TRY();
+		{
+			subtran.enter();
+			plv8_convert_plan_params(params, plan, parstate, values, nulls);
+		}
+		PG_CATCH();
+		{
+			subtran.exit(false);
+			throw pg_error();
+		}
+		PG_END_TRY();
+		subtran.exit(true);
 	}
 
 	PG_TRY();
@@ -807,9 +1006,6 @@ plv8_PlanExecute(const FunctionCallbackInfo<v8::Value> &args)
 	SubTranBlock		subtran;
 	int					status;
 	plv8_param_state   *parstate = NULL;
-	Isolate *		isolate = args.GetIsolate();
-	Local<Context>		context = isolate->GetCurrentContext();
-
 
 	plv8_CheckPlanObject(self);
 
@@ -853,43 +1049,48 @@ plv8_PlanExecute(const FunctionCallbackInfo<v8::Value> &args)
 		nulls = (char *) palloc(sizeof(char) * nparam);
 	}
 
-	for (int i = 0; i < nparam; i++)
 	{
-		Handle<v8::Value>	param = params->Get(context, i).ToLocalChecked();
-		Oid					typid;
+		/*
+		 * Both converting the parameters and running the query can run JS
+		 * that frees the plan.
+		 */
+		PlanUseScope		plan_use(plan, parstate);
 
-		if (parstate)
-			typid = parstate->paramTypes[i];
-		else
-			typid = SPI_getargtypeid(plan, i);
-
-		values[i] = value_get_datum(param, typid, &nulls[i]);
-	}
-
-	PG_TRY();
-	{
-		subtran.enter();
-		if (parstate)
+		PG_TRY();
 		{
-			ParamListInfo	paramLI;
+			subtran.enter();
+			/*
+			 * Convert inside PG_TRY: a conversion error must not longjmp past
+			 * plan_use's destructor and the V8 frames above us.
+			 */
+			plv8_convert_plan_params(params, plan, parstate, values, nulls);
+			if (parstate)
+			{
+				ParamListInfo	paramLI;
 
-			paramLI = plv8_setup_variable_paramlist(parstate, values, nulls);
-			status = SPI_execute_plan_with_paramlist(plan, paramLI, false, 0);
+				paramLI = plv8_setup_variable_paramlist(parstate, values, nulls);
+				status = SPI_execute_plan_with_paramlist(plan, paramLI, false, 0);
+			}
+			else
+				status = SPI_execute_plan(plan, values, nulls, false, 0);
 		}
-		else
-			status = SPI_execute_plan(plan, values, nulls, false, 0);
+		PG_CATCH();
+		{
+			subtran.exit(false);
+			throw pg_error();
+		}
+		PG_END_TRY();
 	}
-	PG_CATCH();
-	{
-		subtran.exit(false);
-		throw pg_error();
-	}
-	PG_END_TRY();
 
 	subtran.exit(true);
 
+	/*
+	 * SPIResultToValue() now frees the tuple table it actually consumed
+	 * itself (see the comment there); SPI_tuptable may no longer point
+	 * to that table by the time we get control back, so don't free it
+	 * again here.
+	 */
 	args.GetReturnValue().Set(SPIResultToValue(status));
-	SPI_freetuptable(SPI_tuptable);
 }
 
 /*
@@ -909,17 +1110,15 @@ plv8_PlanFree(const FunctionCallbackInfo<v8::Value> &args)
 	plan = static_cast<SPIPlanPtr>(
 			Handle<External>::Cast(self->GetInternalField(0))->Value());
 
-	if (plan)
-		status = SPI_freeplan(plan);
-
-	self->SetInternalField(0, External::New(isolate, 0));
-
 	parstate = static_cast<plv8_param_state *>(
 			Handle<External>::Cast(self->GetInternalField(1))->Value());
 
-	if (parstate)
-		pfree(parstate);
+	self->SetInternalField(0, External::New(isolate, 0));
 	self->SetInternalField(1, External::New(isolate, 0));
+
+	/* If the plan is being executed right now, it is freed after that. */
+	if (!PlanUseScope::DeferFree(plan))
+		status = plv8_release_plan(plan, parstate);
 
 	args.GetReturnValue().Set(Int32::New(isolate, status));
 }
@@ -931,7 +1130,6 @@ static void
 plv8_CursorFetch(const FunctionCallbackInfo<v8::Value> &args)
 {
 	Isolate*			isolate = args.GetIsolate();
-	Handle<Context> context = isolate->GetCurrentContext();
 	Handle<v8::Object>	self = args.This();
 
 	plv8_CheckCursorObject(self);
@@ -947,7 +1145,7 @@ plv8_CursorFetch(const FunctionCallbackInfo<v8::Value> &args)
 	if (args.Length() >= 1)
 	{
 		wantarray = true;
-		nfetch = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+		nfetch = ToInt32(args[0]);
 
 		if (nfetch < 0)
 		{
@@ -955,37 +1153,57 @@ plv8_CursorFetch(const FunctionCallbackInfo<v8::Value> &args)
 			forward = false;
 		}
 	}
+	/*
+	 * As in plv8.execute(), use a subtransaction, so that an error can be
+	 * turned into a JS exception and the function can carry on after it.
+	 */
+	SubTranBlock		subtran;
+
 	PG_TRY();
 	{
+		subtran.enter();
 		SPI_cursor_fetch(cursor, forward, nfetch);
 	}
 	PG_CATCH();
 	{
-		SPI_rollback();
-		SPI_finish();
+		subtran.exit(false);
 		throw pg_error();
 	}
 	PG_END_TRY();
+	subtran.exit(true);
 
 	if (SPI_processed > 0)
 	{
-		Converter			conv(SPI_tuptable->tupdesc);
+		/*
+		 * As in SPIResultToValue(): snapshot the row count and tuple
+		 * table before converting any row, and keep using that snapshot
+		 * for the rest of this call.  conv.ToValue() can run arbitrary
+		 * JS (an inherited setter, etc.) that reenters SPI and replaces
+		 * the global SPI_tuptable/SPI_processed; re-reading either
+		 * global mid-loop (the original code re-read SPI_processed as
+		 * the array loop bound on every iteration) risks indexing a
+		 * tuple table with the wrong tupdesc, or walking past the end
+		 * of the table we actually allocated.
+		 */
+		unsigned int		nfetched = SPI_processed;
+		SPITupleTable	   *tuptable = SPI_tuptable;
+		Converter			conv(tuptable->tupdesc);
 
 		if (!wantarray)
 		{
-			Handle<v8::Object>	result = conv.ToValue(SPI_tuptable->vals[0]);
+			Handle<v8::Object>	result = conv.ToValue(tuptable->vals[0]);
 			args.GetReturnValue().Set(result);
-			SPI_freetuptable(SPI_tuptable);
+			SPI_freetuptable(tuptable);
 
 			return;
 		}
 		else
 		{
 			Handle<Array> array = Array::New(isolate);
-			for (unsigned int i = 0; i < SPI_processed; i++)
-				array->Set(context, i, conv.ToValue(SPI_tuptable->vals[i])).Check();
+			for (unsigned int i = 0; i < nfetched; i++)
+				SetProperty(array, i, conv.ToValue(tuptable->vals[i]));
 			args.GetReturnValue().Set(array);
-			SPI_freetuptable(SPI_tuptable);
+			SPI_freetuptable(tuptable);
 			return;
 		}
 	}
@@ -1017,24 +1235,27 @@ plv8_CursorMove(const FunctionCallbackInfo<v8::Value>& args)
 		return;
 	}
 
-	nmove = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+	nmove = ToInt32(args[0]);
 	if (nmove < 0)
 	{
 		nmove = -nmove;
 		forward = false;
 	}
 
+	SubTranBlock		subtran;
+
 	PG_TRY();
 	{
+		subtran.enter();
 		SPI_cursor_move(cursor, forward, nmove);
 	}
 	PG_CATCH();
 	{
-		SPI_rollback();
-		SPI_finish();
+		subtran.exit(false);
 		throw pg_error();
 	}
 	PG_END_TRY();
+	subtran.exit(true);
 
 	args.GetReturnValue().Set(Undefined(isolate));
 }
@@ -1054,17 +1275,20 @@ plv8_CursorClose(const FunctionCallbackInfo<v8::Value> &args)
 	if (!cursor)
 		throw js_error("cannot find cursor");
 
+	SubTranBlock		subtran;
+
 	PG_TRY();
 	{
+		subtran.enter();
 		SPI_cursor_close(cursor);
 	}
 	PG_CATCH();
 	{
-		SPI_rollback();
-		SPI_finish();
+		subtran.exit(false);
 		throw pg_error();
 	}
 	PG_END_TRY();
+	subtran.exit(true);
 
 	args.GetReturnValue().Set(Int32::New(args.GetIsolate(), cursor ? 1 : 0));
 }
@@ -1076,6 +1300,9 @@ static void
 plv8_ReturnNext(const FunctionCallbackInfo<v8::Value>& args)
 {
 	Handle<v8::Object>	self = args.This();
+
+	plv8_CheckPlv8Object(self);
+
 	Handle<v8::Value>	conv_value = self->GetInternalField(PLV8_INTNL_CONV);
 
 	if (!conv_value->IsExternal())
@@ -1136,7 +1363,7 @@ plv8_FindFunction(const FunctionCallbackInfo<v8::Value>& args)
 		args.GetReturnValue().Set(Undefined(isolate));
 		return;
 	}
-	CString				signature(args[0]);
+	CString				signature(ToJSString(args[0]));
 	Local<Function>		func;
 	// Stack-allocate FunctionCallInfoBaseData with
 	// space for 2 arguments:
@@ -1198,6 +1425,9 @@ plv8_GetWindowObject(const FunctionCallbackInfo<v8::Value>& args)
 {
 	Isolate*			isolate = args.GetIsolate();
 	Handle<v8::Object>	self = args.This();
+
+	plv8_CheckPlv8Object(self);
+
 	Handle<v8::Value>	fcinfo_value =
 			self->GetInternalField(PLV8_INTNL_FCINFO);
 
@@ -1212,19 +1442,34 @@ plv8_GetWindowObject(const FunctionCallbackInfo<v8::Value>& args)
 }
 
 /*
- * Short-cut routine for window function API
+ * Get the fcinfo embedded in a window object's internal field, see
+ * plv8_GetWindowObject().  It is only valid during the window function call
+ * the object was made for, but a script can hold on to the object longer.
  */
-static inline WindowObject
-plv8_MyWindowObject(const FunctionCallbackInfo<v8::Value>& args)
+static inline FunctionCallInfo
+plv8_MyWindowCall(const FunctionCallbackInfo<v8::Value>& args)
 {
 	Handle<v8::Object>	self = args.This();
-	/* fcinfo is embedded in the internal field.  See plv8_GetWindowObject() */
+
+	plv8_CheckWindowObject(self);
+
 	FunctionCallInfo fcinfo = static_cast<FunctionCallInfo>(
 			Handle<External>::Cast(self->GetInternalField(0))->Value());
 
 	if (fcinfo == NULL)
 		throw js_error("window function api called with wrong object");
+	if (!IsActiveWindowCall(fcinfo))
+		throw js_error("window object used outside of its window function call");
+	return fcinfo;
+}
 
+/*
+ * Short-cut routine for window function API
+ */
+static inline WindowObject
+plv8_MyWindowObject(const FunctionCallbackInfo<v8::Value>& args)
+{
+	FunctionCallInfo fcinfo = plv8_MyWindowCall(args);
 	WindowObject winobj = PG_WINDOW_OBJECT();
 
 	if (!winobj)
@@ -1240,12 +1485,7 @@ plv8_MyWindowObject(const FunctionCallbackInfo<v8::Value>& args)
 static inline plv8_type *
 plv8_MyArgType(const FunctionCallbackInfo<v8::Value>& args, int argno)
 {
-	Handle<v8::Object>	self = args.This();
-	FunctionCallInfo fcinfo = static_cast<FunctionCallInfo>(
-			Handle<External>::Cast(self->GetInternalField(0))->Value());
-
-	if (fcinfo == NULL)
-		throw js_error("window function api called with wrong object");
+	FunctionCallInfo fcinfo = plv8_MyWindowCall(args);
 
 	/* This is safe to call in C++ context (without PG_TRY). */
 	return get_plv8_type(fcinfo, argno);
@@ -1258,14 +1498,8 @@ plv8_MyArgType(const FunctionCallbackInfo<v8::Value>& args, int argno)
 static inline void
 plv8_CheckArgno(const FunctionCallbackInfo<v8::Value>& args, int argno)
 {
-	Handle<v8::Object>	self = args.This();
-	FunctionCallInfo fcinfo = static_cast<FunctionCallInfo>(
-			Handle<External>::Cast(self->GetInternalField(0))->Value());
+	FunctionCallInfo fcinfo = plv8_MyWindowCall(args);
 
-	if (fcinfo == NULL)
-	{
-		throw js_error("window function api called with wrong object");
-	}
 	if (argno < 0 || argno >= fcinfo->nargs)
 	{
 		throw js_error("argument number out of range");
@@ -1288,7 +1522,7 @@ plv8_WinGetPartitionLocal(const FunctionCallbackInfo<v8::Value>& args)
 	if (args.Length() < 1)
 		size = 1000; /* default 1K */
 	else {
-		const int input_size = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+		const int input_size = ToInt32(args[0]);
 		if (input_size < 0) {
 			args.GetReturnValue().Set(isolate->ThrowException(v8::String::NewFromUtf8(args.GetIsolate(), "allocation size cannot be negative").ToLocalChecked()));
 			return;
@@ -1430,7 +1664,7 @@ plv8_WinSetMarkPosition(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(isolate));
 		return;
         }
-	int64		markpos = args[0]->IntegerValue(isolate->GetCurrentContext()).ToChecked();
+	int64		markpos = ToInteger(args[0]);
 
 	PG_TRY();
 	{
@@ -1457,8 +1691,8 @@ plv8_WinRowsArePeers(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(isolate));
 		return;
 	}
-	int64		pos1 = args[0]->IntegerValue(isolate->GetCurrentContext()).ToChecked();
-	int64		pos2 = args[1]->IntegerValue(isolate->GetCurrentContext()).ToChecked();
+	int64		pos1 = ToInteger(args[0]);
+	int64		pos2 = ToInteger(args[1]);
 	bool		res = false;
 
 	PG_TRY();
@@ -1485,9 +1719,9 @@ plv8_WinGetFuncArgInPartition(const FunctionCallbackInfo<v8::Value>& args)
 	/* Since we return undefined in "isout" case, throw if arg isn't enough. */
 	if (args.Length() < 4)
 		throw js_error("argument not enough");
-	int			argno = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
-	int			relpos = args[1]->Int32Value(isolate->GetCurrentContext()).ToChecked();
-	int			seektype = args[2]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+	int			argno = ToInt32(args[0]);
+	int			relpos = ToInt32(args[1]);
+	int			seektype = ToInt32(args[2]);
 	bool		set_mark = args[3]->BooleanValue(isolate);
 	bool		isnull, isout;
 	Datum		res;
@@ -1532,9 +1766,9 @@ plv8_WinGetFuncArgInFrame(const FunctionCallbackInfo<v8::Value>& args)
 	/* Since we return undefined in "isout" case, throw if arg isn't enough. */
 	if (args.Length() < 4)
 		throw js_error("argument not enough");
-	int			argno = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
-	int			relpos = args[1]->Int32Value(isolate->GetCurrentContext()).ToChecked();
-	int			seektype = args[2]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+	int			argno = ToInt32(args[0]);
+	int			relpos = ToInt32(args[1]);
+	int			seektype = ToInt32(args[2]);
 	bool		set_mark = args[3]->BooleanValue(isolate);
 	bool		isnull, isout;
 	Datum		res;
@@ -1580,7 +1814,7 @@ plv8_WinGetFuncArgCurrent(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(isolate));
 		return;
         }
-	int			argno = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+	int			argno = ToInt32(args[0]);
 	bool		isnull;
 	Datum		res;
 
@@ -1613,7 +1847,7 @@ plv8_QuoteLiteral(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(args.GetIsolate()));
 		return;
 	}
-	CString			instr(args[0]);
+	CString			instr(ToJSString(args[0]));
 	char		   *result;
 
 	PG_TRY();
@@ -1639,7 +1873,7 @@ plv8_QuoteNullable(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(args.GetIsolate()));
 		return;
 	}
-	CString			instr(args[0]);
+	CString			instr(ToJSString(args[0]));
 	char		   *result;
 
 	if (args[0]->IsNull() || args[0]->IsUndefined()) {
@@ -1670,7 +1904,7 @@ plv8_QuoteIdent(const FunctionCallbackInfo<v8::Value>& args)
                 args.GetReturnValue().Set(Undefined(args.GetIsolate()));
 		return;
 	}
-	CString			instr(args[0]);
+	CString			instr(ToJSString(args[0]));
 	const char	   *result;
 
 	PG_TRY();
@@ -1713,9 +1947,9 @@ void GetMemoryInfo(v8::Local<v8::Object> obj) {
 	Local<v8::Value> used = Local<v8::Value>::New(isolate, Number::New(isolate, v8_heap_stats.used_heap_size()));
 	Local<v8::Value> external = Local<v8::Value>::New(isolate, Number::New(isolate, v8_heap_stats.external_memory()));
 
-	obj->Set(context, v8::String::NewFromUtf8(isolate, "total_heap_size").ToLocalChecked(), total).Check();
-	obj->Set(context, v8::String::NewFromUtf8(isolate, "used_heap_size").ToLocalChecked(), used).Check();
-	obj->Set(context, v8::String::NewFromUtf8(isolate, "external_memory").ToLocalChecked(), external).Check();
+	obj->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "total_heap_size").ToLocalChecked(), total).Check();
+	obj->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "used_heap_size").ToLocalChecked(), used).Check();
+	obj->CreateDataProperty(context, v8::String::NewFromUtf8(isolate, "external_memory").ToLocalChecked(), external).Check();
 }
 
 static void

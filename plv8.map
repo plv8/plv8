@@ -1,0 +1,19 @@
+/*
+ * Only export what PostgreSQL looks up.  PostgreSQL loads libraries with
+ * RTLD_GLOBAL, so when another version of plv8 is already loaded, as it can be
+ * while upgrading, everything exported by both would be taken from that one:
+ * the new plv8 would run the V8 of the old one.
+ */
+{
+	global:
+		Pg_magic_func;
+		_PG_init;
+		pg_finfo_*;
+		plv8_call_handler;
+		plv8_inline_handler;
+		plv8_call_validator;
+		plv8_reset;
+		plv8_info;
+	local:
+		*;
+};

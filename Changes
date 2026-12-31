@@ -1,5 +1,94 @@
 Revision history for plv8
 
+3.2.6       2026-12-29
+            - fix a reentrant type confusion in plv8.execute(), plan.execute()
+              and cursor.fetch(): JS run while converting an SPI result row
+              (an inherited setter, etc.) could reenter SPI and make later
+              rows in the same conversion read through the wrong tuple
+              descriptor, walk past the end of the tuple table, or
+              dereference it as NULL
+            - fix a crash when a property setter throws during SPI result
+              conversion
+            - fix a cross-wrapper type confusion: window object methods,
+              plv8.return_next() and plv8.get_window_object() did not check
+              that Function.prototype.call's receiver was actually the
+              expected wrapper, so e.g. a window method called with a
+              PreparedPlan as "this" reinterpreted unrelated native pointers
+              and could crash the backend from a plain read-only call
+            - fix a use-after-free in plv8_int2array/int4array/int8array/
+              float4array/float8array fast-array conversion: a typed array
+              stashed in a JS global and returned in a later statement
+              could read back whatever unrelated data now occupied its
+              original (by then long freed) PostgreSQL allocation, instead
+              of its own contents
+            - fix a crash on PostgreSQL 19: once a session had made any plv8
+              call, a later statement timeout or query cancellation in that
+              session could crash the backend, because PostgreSQL 19 installs
+              its signal handlers with sigaction()'s SA_SIGINFO flag, and
+              saving/restoring them with signal() (as plv8 did to install its
+              own handler for the duration of a call) silently dropped that
+              flag from PostgreSQL's handler (#622)
+            - fix plv8's own signal handler, installed so a JS execution can
+              be interrupted by a cancel or terminate signal, being left
+              permanently uninstalled after a session's first plv8 call: the
+              handler is installed once per call and put back when the call
+              returns, but a guard meant to install it only once per backend
+              never noticed it had already been put back, so a signal
+              arriving during any later call's JS execution reached
+              PostgreSQL's own handler directly instead of interrupting it
+            - fix a use-after-free when a plan prepared without explicit
+              parameter types is kept (e.g. in a JS global) and used after the
+              call that prepared it
+            - fix a use-after-free when plan.free() is called while the plan
+              is being used, from a parameter's conversion or from the query
+              itself; the plan is now freed once it is no longer in use
+            - fix a use-after-free when a window object is kept and used after
+              its window function call has ended; that is now an error
+            - fix an out-of-bounds read when converting a string containing
+              \u0000 to jsonb; it is now rejected like jsonb input does
+            - a parameter that plan.execute() or plan.cursor() cannot convert
+              now throws an exception that JS can catch
+            - so does an unknown type passed to plv8.prepare(); that error
+              used to bypass V8 and could crash the backend later on
+            - so do errors from cursor.fetch(), cursor.move() and
+              cursor.close(), which had the same problem and were reported as
+              "invalid transaction termination"
+            - fix backend crashes when JS code that runs while a value is being
+              converted (a getter, a proxy, toString() or valueOf()) throws,
+              and when a Symbol is given where a string or number is needed;
+              the error is now reported like any other
+            - the same for property setters
+            - fix a crash when converting a circular structure to jsonb
+            - fix a crash when a set-returning or window function is called
+              after the plv8 global has been replaced
+            - fix a crash when plv8_reset() is called from inside a plv8
+              function; that is now an error
+            - fix an empty array passed as one of the plv8_*array domains
+              failing with "Out of memory error"
+            - fix dates before 2000-01-01 being rounded up to the next day
+              when a JS Date with a time is converted to a date
+            - converting an invalid Date to a date or timestamp is now an
+              error, instead of resulting in 2000-01-01; this includes Dates
+              made from infinity, which JS cannot represent
+            - fix Dates in arrays and on the top level becoming {} in jsonb
+            - return rows from MERGE ... RETURNING on postgres 17 and later
+            - make plv8.start_proc settable only by superusers; a value chosen
+              by a less-privileged role ran that role's code as the owner of
+              the JavaScript context (CVE-TBD)
+            - fix a backend crash when a (superuser-set) plv8.start_proc throws
+              while the context is built for a function call or validation; the
+              error is now reported normally
+            - fix upgrade scripts leaving plv8_reset() and plv8_info() on the
+              library of the old version, where they had no effect; add them
+              and plv8_int8array when upgrading from versions before 3.0
+            - upgrading no longer needs the library of the old version
+            - add missing upgrade scripts from 2.0.2, 2.1.1, 3.1.9 and 3.1.10
+            - install the upgrade scripts when running only `make install`
+            - fix crashes and use of freed memory when a session that has used
+              one version of plv8 loads another, as it does when upgrading
+            - fix returning values from functions declared to return one of
+              the plv8_*array domains
+
 3.2.5       2026-09-20
             - fix crash when a cached function is run as a different user via
               security definer or set role, or after plv8_reset() (#606)
